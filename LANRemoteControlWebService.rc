@@ -1,0 +1,55 @@
+﻿// ============================================================================
+// LANRemoteControlWebService.rc
+// Visual Studio Resource Script
+// ============================================================================
+// 说明:
+//   1. 本主程序为纯后台服务, 无 GUI / 无托盘 / 无控制台黑窗口。
+//   2. 已移除 IDI_K01_ICON ICON 资源定义, 主程序不再作为 exe 程序图标。
+//   3. 保留 IDR_K01_RCDATA 二进制资源(k01.ico), 供 /favicon.ico 路由
+//      直接读取发送, 保证网页标签图标正常渲染。
+//   4. 托盘图标资源已迁移到 BaiqinLANRemoteControlMaster.rc。
+//   5. 版本信息块用于文件属性显示。
+// ============================================================================
+#pragma code_page(65001)
+
+#include <windows.h>
+
+// ---------------------------------------------------------------------------
+// RCDATA 资源: 将 k01.ico 作为原始二进制数据嵌入
+// 资源ID与源码中 IDR_K01_RCDATA (101) 对应
+// 运行时通过 FindResourceW/LoadResource/LockResource 读取并作为 favicon 发送
+// ---------------------------------------------------------------------------
+IDR_K01_RCDATA RCDATA "k01.ico"
+
+// ---------------------------------------------------------------------------
+// 版本信息 (用于文件属性 -> 详细信息)
+// ---------------------------------------------------------------------------
+VS_VERSION_INFO VERSIONINFO
+ FILEVERSION    2,41,0,0
+ PRODUCTVERSION 2,41,0,0
+ FILEFLAGSMASK  0x3fL
+ FILEFLAGS      0x0L
+ FILEOS         0x40004L
+ FILETYPE       0x1L
+ FILESUBTYPE    0x0L
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "080404b0"
+        BEGIN
+            VALUE "CompanyName",      "柏钦软件工作室"
+            VALUE "FileDescription",  "LAN Remote Control Web Service (Backend)"
+            VALUE "FileVersion",      "2.41.0.0"
+            VALUE "InternalName",     "LANRemoteControlWebService"
+            VALUE "LegalCopyright",   "Copyright (C) 2026 柏钦软件工作室"
+            VALUE "OriginalFilename", "LANRemoteControlWebService.exe"
+            VALUE "ProductName",      "LAN Remote Control Web Service"
+            VALUE "ProductVersion",   "2.41.0.0"
+            VALUE "Comments",         "LAN screen projection + audio + web remote control backend service. Pure background, no GUI / no tray. | Licensed under the Apache License, Version 2.0"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x804, 1200
+    END
+END

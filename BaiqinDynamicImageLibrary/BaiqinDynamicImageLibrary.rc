@@ -1,0 +1,35 @@
+﻿#pragma code_page(65001)
+#include <windows.h>
+201 RCDATA "k02.gif"
+202 RCDATA "k03.png"
+203 RCDATA "k04.gif"
+204 RCDATA "k05.gif"
+VS_VERSION_INFO VERSIONINFO
+ FILEVERSION    2,41,0,0
+ PRODUCTVERSION 2,41,0,0
+ FILEFLAGSMASK  0x3fL
+ FILEFLAGS      0x0L
+ FILEOS         0x40004L
+ FILETYPE       0x1L
+ FILESUBTYPE    0x0L
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "080404b0"
+        BEGIN
+            VALUE "CompanyName",      "柏钦软件工作室"
+            VALUE "FileDescription",  "柏钦动态图像库"
+            VALUE "FileVersion",      "2.41.0.0"
+            VALUE "InternalName",     "BaiqinDynamicImageLibrary"
+            VALUE "LegalCopyright",   "Copyright (C) 2026 柏钦软件工作室"
+            VALUE "OriginalFilename", "BaiqinDynamicImageLibrary.exe"
+            VALUE "ProductName",      "柏钦动态图像库"
+            VALUE "ProductVersion",   "2.41.0.0"
+            VALUE "ProductVersion",   "2.41.0.0"VALUE "Comments",         "Licensed under the Apache License, Version 2.0"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x804, 1200
+    END
+END

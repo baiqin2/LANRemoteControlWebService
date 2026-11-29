@@ -1,0 +1,41 @@
+; ============================================================================
+; BaiqinMacroRecord.def
+; ----------------------------------------------------------------------------
+; Module-definition file for the BaiqinMacroRecord DLL (public export table).
+; NOTE: kept pure ASCII on purpose -- .def files are read by link.exe / GNU ld
+;       as ANSI text, so no UTF-8 BOM and no non-ASCII characters are used
+;       here. This avoids any codepage ambiguity between MSVC and MinGW.
+;
+; Where this file belongs:
+;   - Add this file ONLY to the "BaiqinMacroRecord" DLL project (linker input);
+;   - The host exe project does NOT need it (the host side only includes
+;     BaiqinMacroRecordApi.h).
+;
+; How to use:
+;   - Visual Studio 2022 Community: just add this file to the DLL project
+;     (VS passes .def to the linker automatically). Or set it manually:
+;     Project Properties -> Linker -> Input -> Module Definition File
+;   - MinGW-w64 (g++): pass this file directly on the command line, e.g.:
+;     g++ -shared -std=c++17 -O2 -Wall -Wextra
+;         BaiqinMacroRecord.cpp BaiqinMacroRecord.def
+;         -o BaiqinMacroRecord.dll
+;
+; NOTE: never append comments after a line's content (GNU ld does not support
+;       trailing comments); keep comments on their own lines.
+; ============================================================================
+
+LIBRARY BaiqinMacroRecord
+
+EXPORTS
+    ; Init (pass host exe dir, restore on-disk state, refresh storage dir)
+    BaiqinMacroRecord_Init               @1
+    ; Generate the /BaiqinMacroRecord sub-site HTML
+    BaiqinMacroRecord_GetPage            @2
+    ; API channel (status/start/stop/play/stoppb/streamon)
+    BaiqinMacroRecord_Api                @3
+    ; Get latest screen JPEG frame (via BaiqinStreamGuard.dll)
+    BaiqinMacroRecord_GetFrame           @4
+    ; Read 16-bit mono PCM audio (via BaiqinStreamGuard.dll)
+    BaiqinMacroRecord_GetAudio           @5
+    ; Query audio sample rate (0 = not ready)
+    BaiqinMacroRecord_GetAudioSampleRate @6

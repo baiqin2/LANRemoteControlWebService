@@ -1,0 +1,61 @@
+; ============================================================================
+; BaiqinStreamGuard.def
+; ----------------------------------------------------------------------------
+; BaiqinStreamGuard DLL 模块定义文件 (公开导出表)
+;
+; ★ 文件归属:
+;   - 本文件只导入到 "BaiqinStreamGuard" DLL 项目 (链接器输入);
+;   - 宿主 exe / DLL 项目不需要本文件 (宿主侧用 BaiqinStreamGuardApi.h 即可)。
+;
+; 作用:
+;   1) 以固定的、未修饰的公开名称导出全部接口函数, 编译成品 DLL 后
+;      可用 dumpbin /exports、objdump -p、Dependency Walker、
+;      Process Explorer、PE Explorer 等任意工具直接查看;
+;   2) 固定导出序号 (Ordinal), 便于 GetProcAddress 按序号稳定调用;
+;   3) 即使未来函数签名变化, 公开导出名保持不变。
+;
+; 使用方式:
+;   - Visual Studio 2022 社区版: 将本文件直接添加进 DLL 项目即可
+;     (VS 自动识别 .def 并传给链接器); 亦可手动设置:
+;     项目属性 -> 链接器 -> 输入 -> 模块定义文件 = BaiqinStreamGuard.def
+;   - MinGW-w64 (g++): 编译命令中直接带上本文件, 例如:
+;     g++ -shared -std=c++17 -O2 -Wall -Wextra
+;         BaiqinStreamGuard.cpp BaiqinStreamGuard.def
+;         -o BaiqinStreamGuard.dll -lgdiplus -lole32 -luuid
+;
+; 注意: 新增导出接口时, 请同步在下方 EXPORTS 区追加, 并按需递增序号;
+;       行尾不要追加注释 (GNU ld 不支持), 注释请单独成行。
+; ============================================================================
+
+LIBRARY BaiqinStreamGuard
+
+EXPORTS
+    ; ---- 基础信息接口 (已实现) ----
+    ; 返回 DLL 版本字符串
+    BqsgGetVersion               @1
+    ; 检测宿主进程是否在运行
+    BqsgIsHostProcessRunning     @2
+    ; 追加一行 UTF-8 文本到运行日志
+    BqsgWriteLog                 @3
+
+    ; ---- 通用业务接口 (本版本起全部实现) ----
+    ; 启动流服务(投屏+音频)
+    BqsgStart                    @4
+    ; 停止流服务
+    BqsgStop                     @5
+    ; 查询运行状态 (1=运行中)
+    BqsgIsRunning                @6
+    ; 启动屏幕 MJPEG 投屏采集
+    BqsgStartScreenStream        @7
+    ; 停止屏幕投屏采集
+    BqsgStopScreenStream         @8
+    ; 获取最近一帧 JPEG 图像 (buf=NULL 探测大小)
+    BqsgGetScreenJpegFrame       @9
+    ; 启动 WASAPI Loopback 音频采集
+    BqsgStartAudioCapture        @10
+    ; 停止音频采集
+    BqsgStopAudioCapture         @11
+    ; 读取已采集 PCM 音频数据 (buf=NULL 探测可读量)
+    BqsgReadAudioPcm             @12
+    ; 查询音频格式 (采样率/声道/位深; 供网页端 WebAudio 播放)
+    BqsgGetAudioFormat           @13

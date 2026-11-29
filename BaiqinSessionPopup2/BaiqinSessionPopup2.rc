@@ -1,0 +1,50 @@
+﻿// ============================================================================
+// BaiqinSessionPopup2.rc
+// 柏钦会话弹窗配置工具 - 资源文件（嵌入 k06.ico + 版本信息）
+// 编译: VS2022, UTF-8 BOM, 纯 Win32(无 MFC), 仅需 gdiplus.lib
+// ============================================================================
+#pragma code_page(65001)
+
+#include <windows.h>
+
+#ifndef IDR_MAINFRAME
+#define IDR_MAINFRAME 128           // 主图标(窗口左上角/任务栏/Alt-Tab；wWinMain 经 wc.hIcon 加载)
+#endif
+#ifndef IDI_ICON1
+#define IDI_ICON1 101
+#endif
+
+// IDR_MAINFRAME 置于最前：资源管理器/桌面快捷方式/任务管理器进程图标
+// 默认取 exe 第一个图标资源；k06.ico 为标准格式（16/32/48/64/128 档 BMP-DIB + 256 档 PNG）
+IDR_MAINFRAME ICON "k06.ico"
+IDI_ICON1 ICON "k06.ico"
+
+VS_VERSION_INFO VERSIONINFO
+ FILEVERSION    2,41,0,0
+ PRODUCTVERSION 2,41,0,0
+ FILEFLAGSMASK  0x3fL
+ FILEFLAGS      0x0L
+ FILEOS         0x40004L
+ FILETYPE       0x1L
+ FILESUBTYPE    0x0L
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "080404b0"
+        BEGIN
+            VALUE "CompanyName",      "柏钦软件工作室"
+            VALUE "FileDescription",  "柏钦会话弹窗配置工具"
+            VALUE "FileVersion",      "2.41.0.0"
+            VALUE "InternalName",     "BaiqinSessionPopup2"
+            VALUE "LegalCopyright",   "Copyright (C) 2026 柏钦软件工作室"
+            VALUE "OriginalFilename", "BaiqinSessionPopup2.exe"
+            VALUE "ProductName",      "柏钦会话弹窗"
+            VALUE "ProductVersion",   "2.41.0.0"
+            VALUE "ProductVersion",   "2.41.0.0"VALUE "Comments",         "Licensed under the Apache License, Version 2.0"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x804, 1200
+    END
+END

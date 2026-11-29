@@ -1,0 +1,30 @@
+; ============================================================================
+; Baiqin05.def
+; ----------------------------------------------------------------------------
+; Baiqin05 DLL 模块定义文件 (公开导出表, 固定导出序号)
+; 编译成品后可用 dumpbin /exports、objdump -p 等工具直接核对导出名与序号。
+; 新增导出接口时请在下方 EXPORTS 区追加并递增序号; 行尾不要追加注释。
+; ============================================================================
+
+LIBRARY Baiqin05
+
+EXPORTS
+    Baiqin05_GetVersion       @1
+    Baiqin05_Init             @2
+    Baiqin05_StartVideo       @3
+    Baiqin05_StopVideo        @4
+    Baiqin05_IsRunning        @5
+    Baiqin05_ReadChunk        @6
+    Baiqin05_ReadInitSegment  @14
+    Baiqin05_SetKeyFrameInterval @15
+    Baiqin05_SetMirrorEnabled  @16
+    Baiqin05_SetMirrorColor    @17
+    Baiqin05_AddMirrorRect     @18
+    Baiqin05_ClearMirrorRects @19
+    Baiqin05_GetMimeType      @7
+    Baiqin05_GetVideoSize     @8
+    Baiqin05_SetFpsRange      @9
+    Baiqin05_SetBitrate       @10
+    Baiqin05_RequestKeyFrame  @11
+    Baiqin05_GetStats         @12
+    Baiqin05_Release          @13

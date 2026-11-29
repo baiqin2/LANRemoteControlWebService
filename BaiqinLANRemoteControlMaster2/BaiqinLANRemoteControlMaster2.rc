@@ -1,0 +1,33 @@
+﻿// BaiqinLANRemoteControlMaster2.rc — 仅版本信息, 不嵌入任何图标
+#pragma code_page(65001)
+#include <windows.h>
+
+VS_VERSION_INFO VERSIONINFO
+ FILEVERSION    2,41,0,0
+ PRODUCTVERSION 2,41,0,0
+ FILEFLAGSMASK  0x3fL
+ FILEFLAGS      0x0L
+ FILEOS         0x40004L
+ FILETYPE       0x1L
+ FILESUBTYPE    0x0L
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "080404b0"
+        BEGIN
+            VALUE "CompanyName",      "柏钦软件工作室"
+            VALUE "FileDescription",  "柏钦服务控制台"
+            VALUE "FileVersion",      "2.41.0.0"
+            VALUE "InternalName",     "BaiqinLANRemoteControlMaster2"
+            VALUE "LegalCopyright",   "Copyright (C) 2026 柏钦软件工作室"
+            VALUE "OriginalFilename", "BaiqinLANRemoteControlMaster2.exe"
+            VALUE "ProductName",      "柏钦服务控制台"
+            VALUE "ProductVersion",   "2.41.0.0"
+            VALUE "Comments",         "无窗口后台控制程序, 单独启停 LANRemoteControlWebService.exe | Licensed under the Apache License, Version 2.0"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x804, 1200
+    END
+END

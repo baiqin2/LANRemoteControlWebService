@@ -1,0 +1,59 @@
+#pragma code_page(65001)
+#include <windows.h>
+#include "BaiqinLANRemoteControlMaster.h"
+
+100 ICON "k01.ico"
+
+// 一体化窗口: 主窗口为 CreateWindowEx 自绘, 无独立模态对话框 (101 已删除)
+// 窗口为固定大小 (950x795), 不可手动缩放:
+//   样式开关 BAIQIN_MASTER_WINDOW_RESIZABLE 定义于 BaiqinLANRemoteControlMaster.h (0=固定, 1=可缩放),
+//   固定模式下 cpp 中不带 WS_THICKFRAME, WM_NCHITTEST 也不返回边缘缩放命中码
+
+VS_VERSION_INFO VERSIONINFO
+ FILEVERSION    BAIQIN_MASTER_VERSION_MAJOR,BAIQIN_MASTER_VERSION_MINOR,BAIQIN_MASTER_VERSION_REV,BAIQIN_MASTER_VERSION_BUILD
+ PRODUCTVERSION BAIQIN_MASTER_VERSION_MAJOR,BAIQIN_MASTER_VERSION_MINOR,BAIQIN_MASTER_VERSION_REV,BAIQIN_MASTER_VERSION_BUILD
+ FILEFLAGSMASK  0x3fL
+ FILEFLAGS      0x0L
+ FILEOS         0x40004L
+ FILETYPE       0x1L
+ FILESUBTYPE    0x0L
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "080404b0"
+        BEGIN
+            VALUE "CompanyName",      "柏钦软件工作室"
+            VALUE "FileDescription",  BAIQIN_MASTER_FILE_DESCRIPTION
+            VALUE "FileVersion",      "2.41.0.0"
+            VALUE "InternalName",     BAIQIN_MASTER_INTERNAL_NAME
+            VALUE "LegalCopyright",   "Copyright (C) 2026 柏钦软件工作室"
+            VALUE "OriginalFilename", BAIQIN_MASTER_ORIGINAL_FILENAME
+            VALUE "ProductName",      BAIQIN_MASTER_PRODUCT_NAME
+            VALUE "ProductVersion",   "2.41.0.0"
+            VALUE "Comments",         BAIQIN_MASTER_COMMENTS
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x804, 1200
+    END
+END
+
+// requireAdministrator manifest（ID 1，方案 A: 让圆形按钮的防火墙规则移除在默认
+// 双击启动时即拥有管理员权限），内联嵌入，无需外部 .manifest 文件。
+// 需在项目"属性→清单工具→输入和输出→嵌入清单"设为"否"，
+// 否则与链接器生成的默认清单重复，会报 CVT1100 资源重复错误。
+1 RT_MANIFEST
+BEGIN
+    "<?xml version=""1.0"" encoding=""UTF-8"" standalone=""yes""?>"
+    "<assembly xmlns=""urn:schemas-microsoft-com:asm.v1"" manifestVersion=""1.0"">"
+    "<assemblyIdentity version=""2.41.0.0"" processorArchitecture=""*"" name=""BaiqinLANRemoteControlMaster"" type=""win32""/>"
+    "<trustInfo xmlns=""urn:schemas-microsoft-com:asm.v3"">"
+    "<security>"
+    "<requestedPrivileges>"
+    "<requestedExecutionLevel level=""requireAdministrator"" uiAccess=""false""/>"
+    "</requestedPrivileges>"
+    "</security>"
+    "</trustInfo>"
+    "</assembly>"
+END

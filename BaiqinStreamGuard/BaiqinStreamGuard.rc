@@ -1,0 +1,35 @@
+﻿// BaiqinStreamGuard.rc - 版本信息 (纯 VERSIONINFO, 不含图标/对话框/菜单/字符串表)
+// 版本号统一维护点: FILEVERSION / PRODUCTVERSION 与 FileVersion / ProductVersion 字符串
+// 升级版本时本文件共 4 处要同步改 (检查清单见 版本号修改说明.md)
+#pragma code_page(65001)
+#include <windows.h>
+
+VS_VERSION_INFO VERSIONINFO
+ FILEVERSION    2,41,0,0
+ PRODUCTVERSION 2,41,0,0
+ FILEFLAGSMASK  0x3fL
+ FILEFLAGS      0x0L
+ FILEOS         0x40004L
+ FILETYPE       0x2L
+ FILESUBTYPE    0x0L
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "080404b0"
+        BEGIN
+            VALUE "CompanyName",      "柏钦软件工作室"
+            VALUE "FileDescription",  "视频流守护扩展"
+            VALUE "FileVersion",      "2.41.0.0"
+            VALUE "InternalName",     "BaiqinStreamGuard"
+            VALUE "LegalCopyright",   "Copyright (C) 2026 柏钦软件工作室"
+            VALUE "OriginalFilename", "BaiqinStreamGuard.dll"
+            VALUE "ProductName",      "柏钦远控·视频流守护扩展"
+            VALUE "ProductVersion",   "2.41.0.0"
+            VALUE "Comments",         "视频流守护 DLL 扩展库 | Licensed under the Apache License, Version 2.0"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x804, 1200
+    END
+END

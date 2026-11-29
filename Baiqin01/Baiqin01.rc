@@ -1,0 +1,50 @@
+﻿// Baiqin01.rc — 版本信息 + requireAdministrator 内嵌 manifest
+// 不含图标、对话框、菜单、字符串表
+#pragma code_page(65001)
+#include <windows.h>
+
+VS_VERSION_INFO VERSIONINFO
+ FILEVERSION    2,41,0,0
+ PRODUCTVERSION 2,41,0,0
+ FILEFLAGSMASK  0x3fL
+ FILEFLAGS      0x0L
+ FILEOS         0x40004L
+ FILETYPE       0x1L
+ FILESUBTYPE    0x0L
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "080404b0"
+        BEGIN
+            VALUE "CompanyName",      "柏钦软件工作室"
+            VALUE "FileDescription",  "柏钦防火墙前置启动器"
+            VALUE "FileVersion",      "2.41.0.0"
+            VALUE "InternalName",     "Baiqin01"
+            VALUE "LegalCopyright",   "Copyright (C) 2026 柏钦软件工作室"
+            VALUE "OriginalFilename", "Baiqin01.exe"
+            VALUE "ProductName",      "柏钦防火墙前置启动器"
+            VALUE "ProductVersion",   "2.41.0.0"
+            VALUE "Comments",         "检测并关闭防火墙后拉起同目录 LANRemoteControlWebService.exe | Licensed under the Apache License, Version 2.0"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x804, 1200
+    END
+END
+
+// requireAdministrator manifest（ID 1），内联嵌入，无需外部 .manifest 文件
+1 RT_MANIFEST
+BEGIN
+    "<?xml version=""1.0"" encoding=""UTF-8"" standalone=""yes""?>"
+    "<assembly xmlns=""urn:schemas-microsoft-com:asm.v1"" manifestVersion=""1.0"">"
+    "<assemblyIdentity version=""2.41.0.0"" processorArchitecture=""*"" name=""Baiqin01"" type=""win32""/>"
+    "<trustInfo xmlns=""urn:schemas-microsoft-com:asm.v3"">"
+    "<security>"
+    "<requestedPrivileges>"
+    "<requestedExecutionLevel level=""requireAdministrator"" uiAccess=""false""/>"
+    "</requestedPrivileges>"
+    "</security>"
+    "</trustInfo>"
+    "</assembly>"
+END
