@@ -21,8 +21,8 @@ LANGUAGE LANG_CHINESE, SUBLANG_CHINESE_SIMPLIFIED
 // Version
 //
 VS_VERSION_INFO VERSIONINFO
- FILEVERSION    2,41,0,0
- PRODUCTVERSION 2,41,0,0
+ FILEVERSION    2,42,0,0
+ PRODUCTVERSION 2,42,0,0
  FILEFLAGSMASK 0x3fL
 #ifdef _DEBUG
  FILEFLAGS 0x1L
@@ -39,13 +39,13 @@ BEGIN
         BEGIN
             VALUE "FileDescription", "文件后台传输Web服务器"
             VALUE "FileDescription", "文件后台传输Web服务器"VALUE "CompanyName",      "柏钦软件工作室"
-            VALUE "FileVersion", "2.41.0.0"
+            VALUE "FileVersion", "2.42.0.0"
             VALUE "InternalName", "LANFileShareSvc"
              VALUE "LegalCopyright", "Copyright (C) 2026 柏钦软件工作室"
             VALUE "OriginalFilename", "LANFileShareSvc.exe"
             VALUE "ProductName", "LANFileShareSvc"
-            VALUE "ProductVersion", "2.41.0.0"
-            VALUE "ProductVersion", "2.41.0.0"VALUE "Comments",         "Licensed under the Apache License, Version 2.0"
+            VALUE "ProductVersion", "2.42.0.0"
+            VALUE "ProductVersion", "2.42.0.0"VALUE "Comments",         "Licensed under the Apache License, Version 2.0"
         END
     END
     BLOCK "VarFileInfo"

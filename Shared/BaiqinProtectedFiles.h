@@ -68,6 +68,7 @@ static const wchar_t* const BAIQIN_PROTECTED_FILE_NAMES[] = {
     L"Uninstaller.exe",
     L"PostInstall.exe",
     L"Baiqin05.dll",
+    L"Baiqin06.dll",
 };
 
 // 名单项数（新增/删除行后自动同步，无需手工改数字）

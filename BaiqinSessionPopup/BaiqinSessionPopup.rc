@@ -2,8 +2,8 @@
 #include <windows.h>
 100 ICON "k01.ico"
 VS_VERSION_INFO VERSIONINFO
- FILEVERSION    2,41,0,0
- PRODUCTVERSION 2,41,0,0
+ FILEVERSION    2,42,0,0
+ PRODUCTVERSION 2,42,0,0
  FILEFLAGSMASK  0x3fL
  FILEFLAGS      0x0L
  FILEOS         0x40004L
@@ -16,13 +16,13 @@ BEGIN
         BEGIN
             VALUE "CompanyName",      "柏钦软件工作室"
             VALUE "FileDescription",  "柏钦会话弹窗"
-            VALUE "FileVersion",      "2.41.0.0"
+            VALUE "FileVersion",      "2.42.0.0"
             VALUE "InternalName",     "BaiqinSessionPopup"
             VALUE "LegalCopyright",   "Copyright (C) 2026 柏钦软件工作室"
             VALUE "OriginalFilename", "BaiqinSessionPopup.exe"
             VALUE "ProductName",      "柏钦会话弹窗"
-            VALUE "ProductVersion",   "2.41.0.0"
-            VALUE "ProductVersion",   "2.41.0.0"VALUE "Comments",         "Licensed under the Apache License, Version 2.0"
+            VALUE "ProductVersion",   "2.42.0.0"
+            VALUE "ProductVersion",   "2.42.0.0"VALUE "Comments",         "Licensed under the Apache License, Version 2.0"
         END
     END
     BLOCK "VarFileInfo"

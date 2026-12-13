@@ -24,12 +24,12 @@ BEGIN
         BEGIN
             VALUE "CompanyName",      "柏钦软件工作室"
             VALUE "FileDescription",  BAIQIN_MASTER_FILE_DESCRIPTION
-            VALUE "FileVersion",      "2.41.0.0"
+            VALUE "FileVersion",      "2.42.0.0"
             VALUE "InternalName",     BAIQIN_MASTER_INTERNAL_NAME
             VALUE "LegalCopyright",   "Copyright (C) 2026 柏钦软件工作室"
             VALUE "OriginalFilename", BAIQIN_MASTER_ORIGINAL_FILENAME
             VALUE "ProductName",      BAIQIN_MASTER_PRODUCT_NAME
-            VALUE "ProductVersion",   "2.41.0.0"
+            VALUE "ProductVersion",   "2.42.0.0"
             VALUE "Comments",         BAIQIN_MASTER_COMMENTS
         END
     END
@@ -47,7 +47,7 @@ END
 BEGIN
     "<?xml version=""1.0"" encoding=""UTF-8"" standalone=""yes""?>"
     "<assembly xmlns=""urn:schemas-microsoft-com:asm.v1"" manifestVersion=""1.0"">"
-    "<assemblyIdentity version=""2.41.0.0"" processorArchitecture=""*"" name=""BaiqinLANRemoteControlMaster"" type=""win32""/>"
+    "<assemblyIdentity version=""2.42.0.0"" processorArchitecture=""*"" name=""BaiqinLANRemoteControlMaster"" type=""win32""/>"
     "<trustInfo xmlns=""urn:schemas-microsoft-com:asm.v3"">"
     "<security>"
     "<requestedPrivileges>"

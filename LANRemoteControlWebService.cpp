@@ -510,6 +510,24 @@ PFN_BQ05_GetStats        g_baiqin_pfnBq05_GetStats = NULL;
 PFN_BQ05_Release         g_baiqin_pfnBq05_Release = NULL;
 std::mutex               g_baiqin_VideoLoadMtx;     // DLL(加载)互斥锁
 std::atomic<int>         g_baiqin_VideoClients(0);    // /video 在线客户端计数
+// ---- DLL ( Baiqin06.cpp ) 局域网发现广播组件 ----
+//   功能: UDP 7290 应答客户端探测包 + 周期 Beacon 广播, 供 BaiqinLanRcWebSvc 发现本机
+//   文件: Baiqin06.dll, 缺失或失败不影响主服务运行(降级); 显式 LoadLibrary, 不链接 .lib
+//   导出: Baiqin06_GetVersion/Init/StartAnnounce/StopAnnounce/Release
+std::atomic<bool> g_baiqin_Bq06DllTried(false);      // DLL(LoadLibrary)是否已尝试
+std::atomic<bool> g_baiqin_Bq06Available(false);     // DLL(加载+Init)是否可用
+HMODULE           g_baiqin_Bq06Dll = NULL;           // Baiqin06.dll 句柄
+typedef const char* (WINAPI *PFN_BQ06_GetVersion)(void);
+typedef int  (WINAPI *PFN_BQ06_Init)(LPCWSTR);
+typedef int  (WINAPI *PFN_BQ06_StartAnnounce)(int);
+typedef void (WINAPI *PFN_BQ06_StopAnnounce)(void);
+typedef void (WINAPI *PFN_BQ06_Release)(void);
+PFN_BQ06_GetVersion    g_baiqin_pfnBq06_GetVersion    = NULL;
+PFN_BQ06_Init           g_baiqin_pfnBq06_Init          = NULL;
+PFN_BQ06_StartAnnounce  g_baiqin_pfnBq06_StartAnnounce  = NULL;
+PFN_BQ06_StopAnnounce   g_baiqin_pfnBq06_StopAnnounce  = NULL;
+PFN_BQ06_Release        g_baiqin_pfnBq06_Release      = NULL;
+std::mutex              g_baiqin_Bq06LoadMtx;        // DLL(加载)互斥锁
 // ---- 镜中镜遮罩: 客户端上报的自身窗口屏幕矩形 (采集层填充遮罩色) ----
 struct BqMirrorRect { int x; int y; int w; int h; };
 std::mutex               g_baiqin_MirrorMtx;
@@ -2958,6 +2976,76 @@ bool baiqin_LoadBaiqin02Dll() {
     return true;
 }
 
+// ============================================================================
+// 📡 局域网发现广播组件 DLL (Baiqin06.dll)
+//   - UDP 7290 监听客户端探测包并单播应答(主机名+主远控端口), 周期 Beacon 广播;
+//   - 缺失/失败不影响主服务运行(降级); 显式 LoadLibrary, 不链接生成的 .lib
+// ============================================================================
+bool baiqin_LoadBaiqin06Dll() {
+    if (g_baiqin_Bq06DllTried.load()) return g_baiqin_Bq06Available.load();
+    std::lock_guard<std::mutex> lk(g_baiqin_Bq06LoadMtx);
+    if (g_baiqin_Bq06DllTried.load()) return g_baiqin_Bq06Available.load();
+    g_baiqin_Bq06DllTried.store(true);
+    // DLL 搜索目录 (3 个, 与其他子站 DLL 一致)
+    std::wstring dirs[3];
+    dirs[0] = baiqin_WorkDir();
+    dirs[1] = baiqin_ConfigBaseDir();
+    dirs[2] = baiqin_ExeDir();
+    std::wstring lastFailedPath;
+    DWORD lastErr = 0;
+    for (int i = 0; i < 3; ++i) {
+        if (dirs[i].empty()) continue;
+        std::wstring path = dirs[i] + L"Baiqin06.dll";
+        g_baiqin_Bq06Dll = LoadLibraryW(path.c_str());
+        if (g_baiqin_Bq06Dll) break;
+        lastFailedPath = path;
+        lastErr = GetLastError();
+    }
+    if (!g_baiqin_Bq06Dll) {
+        char lb[512];
+        std::string pUtf8;
+        if (!lastFailedPath.empty()) {
+            int pl = WideCharToMultiByte(CP_UTF8, 0, lastFailedPath.c_str(), (int)lastFailedPath.size(), NULL, 0, NULL, NULL);
+            if (pl > 0) { pUtf8.resize(pl); WideCharToMultiByte(CP_UTF8, 0, lastFailedPath.c_str(), (int)lastFailedPath.size(), &pUtf8[0], pl, NULL, NULL); }
+        }
+        snprintf(lb, sizeof(lb), "Baiqin06 DLL加载失败: path=%s err=%lu (局域网发现降级, 主服务不受影响)", pUtf8.c_str(), (unsigned long)lastErr);
+        BqLog_Write(lb);
+        g_baiqin_Bq06Available.store(false);
+        return false;
+    }
+    // 解析导出函数
+    g_baiqin_pfnBq06_GetVersion   = (PFN_BQ06_GetVersion)GetProcAddress(g_baiqin_Bq06Dll, "Baiqin06_GetVersion");
+    g_baiqin_pfnBq06_Init          = (PFN_BQ06_Init)GetProcAddress(g_baiqin_Bq06Dll, "Baiqin06_Init");
+    g_baiqin_pfnBq06_StartAnnounce = (PFN_BQ06_StartAnnounce)GetProcAddress(g_baiqin_Bq06Dll, "Baiqin06_StartAnnounce");
+    g_baiqin_pfnBq06_StopAnnounce  = (PFN_BQ06_StopAnnounce)GetProcAddress(g_baiqin_Bq06Dll, "Baiqin06_StopAnnounce");
+    g_baiqin_pfnBq06_Release       = (PFN_BQ06_Release)GetProcAddress(g_baiqin_Bq06Dll, "Baiqin06_Release");
+    if (!g_baiqin_pfnBq06_Init || !g_baiqin_pfnBq06_StartAnnounce ||
+        !g_baiqin_pfnBq06_StopAnnounce || !g_baiqin_pfnBq06_Release) {
+        BqLog_Write("Baiqin06 DLL导出函数缺失: Init/StartAnnounce/StopAnnounce/Release");
+        FreeLibrary(g_baiqin_Bq06Dll);
+        g_baiqin_Bq06Dll = NULL;
+        g_baiqin_pfnBq06_GetVersion = NULL; g_baiqin_pfnBq06_Init = NULL;
+        g_baiqin_pfnBq06_StartAnnounce = NULL; g_baiqin_pfnBq06_StopAnnounce = NULL;
+        g_baiqin_pfnBq06_Release = NULL;
+        g_baiqin_Bq06Available.store(false);
+        return false;
+    }
+    // 初始化: 传入配置基准目录(本组件不读写配置文件)
+    if (!g_baiqin_pfnBq06_Init(baiqin_ConfigBaseDir().c_str())) {
+        BqLog_Write("Baiqin06 DLL初始化失败: Baiqin06_Init 返回 FALSE");
+        FreeLibrary(g_baiqin_Bq06Dll);
+        g_baiqin_Bq06Dll = NULL;
+        g_baiqin_pfnBq06_GetVersion = NULL; g_baiqin_pfnBq06_Init = NULL;
+        g_baiqin_pfnBq06_StartAnnounce = NULL; g_baiqin_pfnBq06_StopAnnounce = NULL;
+        g_baiqin_pfnBq06_Release = NULL;
+        g_baiqin_Bq06Available.store(false);
+        return false;
+    }
+    BqLog_Write("Baiqin06 DLL加载成功: 局域网发现广播组件就绪");
+    g_baiqin_Bq06Available.store(true);
+    return true;
+}
+
 // GET /baiqin02status : 1=DLL可用, 0=缺失(返回兜底提示页)
 std::string baiqin_Baiqin02Status() {
     return baiqin_LoadBaiqin02Dll() ? "1" : "0";
@@ -5087,6 +5175,12 @@ int WINAPI wWinMain(_In_ HINSTANCE, _In_opt_ HINSTANCE, _In_ PWSTR pCmdLine, _In
         CoUninitialize();
         return 0;
     }
+    // 7.5 📡 局域网发现广播组件: 加载成功后开启 UDP 应答/Beacon, 通告主远控端口;
+    //     缺失或失败静默降级, 不影响 Web 服务与远控功能
+    if (baiqin_LoadBaiqin06Dll() && g_baiqin_pfnBq06_StartAnnounce) {
+        g_baiqin_pfnBq06_StartAnnounce(g_baiqin_Cfg.port);
+    }
+
     // 8. ()
     baiqin_AcceptLoop();
     // 9. 
@@ -5128,6 +5222,17 @@ int WINAPI wWinMain(_In_ HINSTANCE, _In_opt_ HINSTANCE, _In_ PWSTR pCmdLine, _In
         g_baiqin_pfnBaiqin02_Init = NULL;
         g_baiqin_pfnBaiqin02_GetPage = NULL;
         g_baiqin_pfnBaiqin02_Api = NULL;
+    }
+    // 局域网发现广播组件 DLL 卸载: Baiqin06.dll
+    if (g_baiqin_Bq06Dll) {
+        if (g_baiqin_pfnBq06_Release) g_baiqin_pfnBq06_Release();
+        FreeLibrary(g_baiqin_Bq06Dll);
+        g_baiqin_Bq06Dll = NULL;
+        g_baiqin_pfnBq06_GetVersion = NULL;
+        g_baiqin_pfnBq06_Init = NULL;
+        g_baiqin_pfnBq06_StartAnnounce = NULL;
+        g_baiqin_pfnBq06_StopAnnounce = NULL;
+        g_baiqin_pfnBq06_Release = NULL;
     }
     // 视频 DLL 卸载: Baiqin05.dll (H.264 编码)
     if (g_baiqin_VideoDll) {

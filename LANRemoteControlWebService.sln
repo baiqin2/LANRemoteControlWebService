@@ -55,6 +55,8 @@ Project("{8BC9CEB8-8B4A-11D0-8D11-00A0C91BC942}") = "Baiqin03", "Baiqin03\Baiqin
 EndProject
 Project("{8BC9CEB8-8B4A-11D0-8D11-00A0C91BC942}") = "Baiqin05", "Baiqin05\Baiqin05.vcxproj", "{B1D6F9C4-1EBF-42BF-817D-6625D96D62BA}"
 EndProject
+Project("{8BC9CEB8-8B4A-11D0-8D11-00A0C91BC942}") = "Baiqin06", "Baiqin06\Baiqin06.vcxproj", "{615337C7-9A76-45AC-A240-EABDFB4FC68A}"
+EndProject
 Global
 	GlobalSection(SolutionConfigurationPlatforms) = preSolution
 		Debug|x64 = Debug|x64
@@ -271,6 +273,14 @@ Global
 		{B1D6F9C4-1EBF-42BF-817D-6625D96D62BA}.Release|x64.Build.0 = Release|x64
 		{B1D6F9C4-1EBF-42BF-817D-6625D96D62BA}.Release|x86.ActiveCfg = Release|Win32
 		{B1D6F9C4-1EBF-42BF-817D-6625D96D62BA}.Release|x86.Build.0 = Release|Win32
+		{615337C7-9A76-45AC-A240-EABDFB4FC68A}.Debug|x64.ActiveCfg = Debug|x64
+		{615337C7-9A76-45AC-A240-EABDFB4FC68A}.Debug|x64.Build.0 = Debug|x64
+		{615337C7-9A76-45AC-A240-EABDFB4FC68A}.Debug|x86.ActiveCfg = Debug|Win32
+		{615337C7-9A76-45AC-A240-EABDFB4FC68A}.Debug|x86.Build.0 = Debug|Win32
+		{615337C7-9A76-45AC-A240-EABDFB4FC68A}.Release|x64.ActiveCfg = Release|x64
+		{615337C7-9A76-45AC-A240-EABDFB4FC68A}.Release|x64.Build.0 = Release|x64
+		{615337C7-9A76-45AC-A240-EABDFB4FC68A}.Release|x86.ActiveCfg = Release|Win32
+		{615337C7-9A76-45AC-A240-EABDFB4FC68A}.Release|x86.Build.0 = Release|Win32
 	EndGlobalSection
 	GlobalSection(SolutionProperties) = preSolution
 		HideSolutionNode = FALSE
