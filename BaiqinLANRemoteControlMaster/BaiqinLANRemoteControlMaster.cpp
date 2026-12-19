@@ -58,6 +58,7 @@
 #pragma comment(lib, "ws2_32.lib")
 #pragma comment(lib, "ole32.lib")    // CoInitializeEx/CoCreateInstance: 防火墙规则移除
 #pragma comment(lib, "oleaut32.lib") // SysAllocString/SysFreeString
+#pragma comment(lib, "advapi32.lib") // RegOpenKeyExW/RegEnumValueW: 防火墙规则注册表口径校验
 #pragma comment(linker, "/subsystem:windows")
 #pragma comment(linker, "/entry:wWinMainCRTStartup")
 #pragma execution_character_set("utf-8")
@@ -182,6 +183,59 @@ static bool                g_inSizeMove   = false;
 #ifndef IDC_EDIT_BGCOLOR
 #define IDC_EDIT_BGCOLOR                4314
 #endif
+// 视频/镜像 Video 卡片 (WebService 读取, 落 [baiqin])
+#ifndef IDC_EDIT_PMPORT
+#define IDC_EDIT_PMPORT                4315
+#endif
+#ifndef IDC_COMBO_VIDEOMODE
+#define IDC_COMBO_VIDEOMODE             4316
+#endif
+#ifndef IDC_EDIT_VIDEOFPS
+#define IDC_EDIT_VIDEOFPS               4317
+#endif
+#ifndef IDC_EDIT_VIDEOBITRATE
+#define IDC_EDIT_VIDEOBITRATE           4318
+#endif
+#ifndef IDC_EDIT_VIDEOMINFPS
+#define IDC_EDIT_VIDEOMINFPS            4319
+#endif
+#ifndef IDC_EDIT_VIDEOMAXFPS
+#define IDC_EDIT_VIDEOMAXFPS            4320
+#endif
+#ifndef IDC_EDIT_KEYFRAME
+#define IDC_EDIT_KEYFRAME               4321
+#endif
+#ifndef IDC_EDIT_VIDEOSCALE
+#define IDC_EDIT_VIDEOSCALE             4322
+#endif
+#ifndef IDC_CHK_MIRRORSELF
+#define IDC_CHK_MIRRORSELF              4323
+#endif
+#ifndef IDC_BTN_MASKCOLOR
+#define IDC_BTN_MASKCOLOR               4324
+#endif
+#ifndef IDC_EDIT_MASKCOLOR
+#define IDC_EDIT_MASKCOLOR              4325
+#endif
+// 全屏客户端 Baiqin03 卡片 (Baiqin03 读取, 落 [Baiqin03])
+#ifndef IDC_COMBO_COVERMON
+#define IDC_COMBO_COVERMON              4326
+#endif
+#ifndef IDC_EDIT_REASSERTMS
+#define IDC_EDIT_REASSERTMS             4327
+#endif
+#ifndef IDC_EDIT_WATCHDOG
+#define IDC_EDIT_WATCHDOG               4328
+#endif
+#ifndef IDC_CHK_HIDECURSOR
+#define IDC_CHK_HIDECURSOR              4329
+#endif
+#ifndef IDC_CHK_STRICTMODE
+#define IDC_CHK_STRICTMODE              4330
+#endif
+#ifndef IDC_CHK_REMOTESTOP
+#define IDC_CHK_REMOTESTOP              4331
+#endif
 
 // ============================================================================
 // [01] 常量定义
@@ -206,6 +260,7 @@ static const UINT     TIMER_GIF        = 1002;
 static const WCHAR* g_ProductExeList[] =
 {
     L"Baiqin01.exe",
+    L"Baiqin03.exe",
     L"BaiqinDynamicImageLibrary.exe",
     L"BaiqinKeyboardLogger.exe",
     L"BaiqinLANRemoteControlMaster.exe",
@@ -221,6 +276,9 @@ static const int g_ProductExeCount =
     sizeof(g_ProductExeList) / sizeof(g_ProductExeList[0]);
 static const WCHAR g_FwRulePrefixIn[]  = L"Baiqin01_FW_In_";
 static const WCHAR g_FwRulePrefixOut[] = L"Baiqin01_FW_Out_";
+// 防火墙规则注册表持久化键: 加入结果回读校验的权威口径 (COM 集合可能被安全软件代理遮蔽, 不作判定依据)
+static const WCHAR g_FwRegKey[] =
+    L"SYSTEM\\CurrentControlSet\\Services\\SharedAccess\\Parameters\\FirewallPolicy\\FirewallRules";
 
 // ============================================================================
 // [02] 浅色主题配色 (禁止夜间效果)
@@ -236,6 +294,11 @@ static const WCHAR g_FwRulePrefixOut[] = L"Baiqin01_FW_Out_";
 #define COLOR_INPUT_BORDER RGB(213, 219, 230)  // 输入框常规边框
 #define COLOR_TOP_BAR     RGB(248, 250, 253)   // 顶部条背景
 #define COLOR_TOP_BORDER  RGB(226, 231, 240)   // 顶/底部条分隔线
+// 自绘垂直滑块: 轨道 / thumb 常态 / 悬停 / 按下拖动
+#define COLOR_SCROLL_TRACK RGB(236, 239, 244)
+#define COLOR_SCROLL_THUMB   RGB(190, 199, 212)
+#define COLOR_SCROLL_THUMB_H RGB(160, 174, 192)
+#define COLOR_SCROLL_THUMB_D RGB(120, 138, 165)
 // 标题栏蓝渐变
 #define COLOR_TITLE_A     RGB(47, 111, 179)
 #define COLOR_TITLE_B     RGB(74, 143, 214)
@@ -271,12 +334,28 @@ static UIControl g_capMin = {};         // 标题栏最小化按钮
 static UIControl g_capMax = {};         // 标题栏最大化/还原按钮
 static UIControl g_capClose = {};       // 标题栏关闭按钮
 
+// 悬停按钮时使用的手型光标 (标题栏最小化/关闭仍保持系统箭头)
+static HCURSOR g_hCursorHand = NULL;
+
 static RECT g_titleBarRect = {};
 static RECT g_topBarRect = {};
 static RECT g_footerRect = {};
 static RECT g_statusPillRect = {};
 static int  g_cxClient = 0;
 static int  g_cyClient = 0;
+
+// 配置区垂直滚动状态 (卡片固定堆叠, 内容超出视口时可上下滚动)
+static int  g_scrollY   = 0;   // 当前纵向滚动偏移(像素), 0 = 顶部
+static int  g_contentH   = 0;   // 配置区内容总高(固定堆叠, 不含视口裁剪)
+static int  g_viewH      = 0;   // 配置区可视高度(顶部条底 ~ 底部条顶)
+static int  g_maxScroll  = 0;   // 最大可滚动像素 = max(0, contentH - viewH)
+
+// 自绘垂直滑块状态 (系统滚动条已被 WM_NCCALCSIZE 全裁, 轨道/thumb 均在客户区自绘)
+static RECT g_scrollTrack   = {};   // 滑块轨道(客户区坐标)
+static RECT g_thumbRect     = {};   // thumb 可拖动块
+static bool g_thumbDragging = false; // thumb 正在拖动
+static int  g_thumbDragOff  = 0;    // 按下点在 thumb 内的纵向偏移
+static bool g_thumbHover    = false; // thumb 悬停态
 
 // 配置区 8 张分组卡片
 static RECT g_cardServer = {};    // 服务器 Server
@@ -287,6 +366,8 @@ static RECT g_cardUpSearch = {};  // 上传与搜索
 static RECT g_cardWebCtrl = {};   // 网站与主控
 static RECT g_cardSuspend = {};   // 挂起保护名单 (只读)
 static RECT g_cardKill = {};      // 结束保护名单 (只读)
+static RECT g_cardVideo = {};     // 视频/镜像 Video
+static RECT g_cardBq03 = {};     // 全屏客户端 Baiqin03
 
 // 字体与画刷
 static HFONT g_hFontCtl = NULL;      // 原生控件字体 (输入框/下拉/复选框)
@@ -332,6 +413,24 @@ struct MgrConfig {
     std::wstring exitHotkey     = L"Ctrl+Alt+Shift+F12";   // 主退出快捷键
     std::wstring exitHotkey2    = L"";                     // 备用退出快捷键
     std::wstring bgColor        = L"000000";               // 全屏窗口背景色 RRGGBB [Baiqin03]
+    // ---- 视频/镜像 [baiqin] (WebService 读取) ----
+    int          processMgmtPort  = 7279;   // 进程管理服务端口
+    int          videoMode        = 2;      // 0=纯JPEG 1=纯H.264 2=混合
+    int          videoFps         = 15;     // 目标帧率
+    int          videoBitrateKbps = 1500;   // 目标码率 kbps
+    int          videoMinFps      = 5;      // 自适应帧率下限
+    int          videoMaxFps      = 25;     // 自适应帧率上限
+    int          keyFrameIntervalSec = 2;   // 关键帧间隔(秒)
+    int          videoScale       = 100;    // 编码分辨率缩放百分比 50-100
+    int          mirrorExcludeSelf = 1;     // 镜中镜: 采集层遮罩自身客户端窗口
+    std::wstring mirrorMaskColor  = L"000000"; // 遮罩颜色 RRGGBB
+    // ---- 全屏客户端 [Baiqin03] ----
+    std::wstring coverMonitors    = L"all"; // all=全部显示器 / primary=仅主屏
+    int          reassertMs       = 200;    // 全屏窗口重绘间隔 ms (下限 100)
+    int          watchdogMinutes  = 0;      // 看门狗分钟 (0=关闭)
+    int          hideCursor       = 1;      // 隐藏光标
+    int          strictMode       = 0;      // 严格模式
+    int          allowRemoteStop  = 1;      // 允许远程停止
     // 保护名单 (只读展示, 不写回)
     std::wstring suspendProtect = L"";
     std::wstring killProtect    = L"";
@@ -339,6 +438,7 @@ struct MgrConfig {
 
 static MgrConfig g_cfg;
 static COLORREF  g_bgColorPreview = RGB(0, 0, 0);   // 背景色色块按钮当前显示色
+static COLORREF  g_maskColorPreview = RGB(0, 0, 0); // 镜中镜遮罩色块按钮当前显示色
 static bool       g_serviceRunning = false;
 static HINSTANCE  g_hInst = NULL;
 static HWND       g_hWnd = NULL;
@@ -359,6 +459,8 @@ static void Mgr_CalcLayout(int cx, int cy);
 static void Mgr_PopupStopMenu(HWND hWnd);
 static void Mgr_PopupStartMenu(HWND hWnd);
 static bool Mgr_StartViaBaiqin01();
+static void Mgr_ShowSaveToast(HWND hOwner, const wchar_t* toastText, int toastKind);
+static BOOL Mgr_VerifyFirewallRules(int* outExpected, int* outHit);
 
 // ============================================================================
 // [05] 工具函数
@@ -462,6 +564,74 @@ static std::wstring Mgr_ResolveIniPath(const std::wstring& iniFile) {
     if (!g_tempIniFile.empty()) DeleteFileW(g_tempIniFile.c_str());
     g_tempIniFile = tempFile;
     return tempFile;
+}
+
+// 确保 ini 文件以 UTF-16 LE (FF FE) 落盘:
+//   - 文件不存在: 直接创建并写 UTF-16 LE BOM;
+//   - 已是 UTF-16 LE: 原样不动;
+//   - 否则(ANSI/GBK/UTF-8 无 BOM): 按对应代码页解码后重写为 UTF-16 LE, 避免后续
+//     WritePrivateProfileStringW 继承 ANSI 编码导致站点名称等中文回读乱码。
+// 返回 true = 文件已是(或已规范为) UTF-16 LE; false = 规范化失败(沿用原文件)。
+static bool Mgr_EnsureIniUtf16Le(const std::wstring& iniFile) {
+    if (iniFile.empty()) return false;
+    HANDLE hFile = CreateFileW(iniFile.c_str(), GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ,
+                               NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (hFile == INVALID_HANDLE_VALUE) {
+        // 不存在: 创建空 UTF-16 LE 文件 (仅 BOM)
+        HANDLE hNew = CreateFileW(iniFile.c_str(), GENERIC_WRITE, 0, NULL, CREATE_ALWAYS,
+                                  FILE_ATTRIBUTE_NORMAL, NULL);
+        if (hNew == INVALID_HANDLE_VALUE) return false;
+        WORD bom = 0xFEFF;
+        DWORD wr = 0;
+        WriteFile(hNew, &bom, 2, &wr, NULL);
+        CloseHandle(hNew);
+        return true;
+    }
+    BYTE bom[3] = { 0 };
+    DWORD read = 0;
+    if (!ReadFile(hFile, bom, 3, &read, NULL) || read < 2) {
+        CloseHandle(hFile);
+        return false;
+    }
+    if (bom[0] == 0xFF && bom[1] == 0xFE) { CloseHandle(hFile); return true; }
+
+    DWORD fileSize = GetFileSize(hFile, NULL);
+    std::vector<BYTE> fileData;
+    UINT codePage = CP_ACP;
+    int dataOffset = 0;
+    if (fileSize != INVALID_FILE_SIZE && fileSize > (DWORD)3) {
+        bool isUtf8 = (read >= 3 && bom[0] == 0xEF && bom[1] == 0xBB && bom[2] == 0xBF);
+        codePage = isUtf8 ? CP_UTF8 : CP_ACP;
+        dataOffset = isUtf8 ? 3 : 0;
+        fileData.resize(fileSize);
+        SetFilePointer(hFile, 0, NULL, FILE_BEGIN);
+        if (!ReadFile(hFile, fileData.data(), fileSize, &read, NULL)) {
+            CloseHandle(hFile);
+            return false;
+        }
+    }
+    CloseHandle(hFile);
+
+    int wlen = 0;
+    std::vector<wchar_t> wbuf;
+    if (fileSize > (DWORD)dataOffset) {
+        wlen = MultiByteToWideChar(codePage, 0, (LPCSTR)(fileData.data() + dataOffset),
+                                   (int)(fileSize - dataOffset), NULL, 0);
+        if (wlen <= 0) return false;
+        wbuf.resize(wlen);
+        MultiByteToWideChar(codePage, 0, (LPCSTR)(fileData.data() + dataOffset),
+                            (int)(fileSize - dataOffset), wbuf.data(), wlen);
+    }
+
+    HANDLE hOut = CreateFileW(iniFile.c_str(), GENERIC_WRITE, 0, NULL, CREATE_ALWAYS,
+                              FILE_ATTRIBUTE_NORMAL, NULL);
+    if (hOut == INVALID_HANDLE_VALUE) return false;
+    WORD utf16Bom = 0xFEFF;
+    DWORD wr = 0;
+    WriteFile(hOut, &utf16Bom, 2, &wr, NULL);
+    if (wlen > 0) WriteFile(hOut, wbuf.data(), wlen * (DWORD)sizeof(wchar_t), &wr, NULL);
+    CloseHandle(hOut);
+    return true;
 }
 
 // 读取某段 Protect1..N 名单 (只读展示用)
@@ -601,6 +771,22 @@ static void Mgr_LoadConfig() {
     wchar_t bufExitHk[64] = { 0 };
     wchar_t bufExitHk2[64] = { 0 };
     wchar_t bufBgColor[32] = { 0 };
+    wchar_t bufPmPort[16] = { 0 };
+    wchar_t bufVidMode[16] = { 0 };
+    wchar_t bufVidFps[16] = { 0 };
+    wchar_t bufVidBitrate[16] = { 0 };
+    wchar_t bufVidMinFps[16] = { 0 };
+    wchar_t bufVidMaxFps[16] = { 0 };
+    wchar_t bufKeyInt[16] = { 0 };
+    wchar_t bufVidScale[16] = { 0 };
+    wchar_t bufMirrorExcl[16] = { 0 };
+    wchar_t bufMaskColor[32] = { 0 };
+    wchar_t bufCoverMon[32] = { 0 };
+    wchar_t bufReassert[16] = { 0 };
+    wchar_t bufWatchdog[16] = { 0 };
+    wchar_t bufHideCursor[16] = { 0 };
+    wchar_t bufStrict[16] = { 0 };
+    wchar_t bufRemoteStop[16] = { 0 };
 
     GetPrivateProfileStringW(L"baiqin", L"IP", L"0.0.0.0", bufIP, 64, useIni.c_str());
     GetPrivateProfileStringW(L"baiqin", L"Port", L"7281", bufPort, 16, useIni.c_str());
@@ -632,6 +818,24 @@ static void Mgr_LoadConfig() {
     GetPrivateProfileStringW(L"Baiqin03", L"ExitHotkey", L"Ctrl+Alt+Shift+F12", bufExitHk, 64, useIni.c_str());
     GetPrivateProfileStringW(L"Baiqin03", L"ExitHotkey2", L"", bufExitHk2, 64, useIni.c_str());
     GetPrivateProfileStringW(L"Baiqin03", L"BackgroundColor", L"000000", bufBgColor, 32, useIni.c_str());
+    // 视频/镜像 [baiqin]
+    GetPrivateProfileStringW(L"baiqin", L"ProcessMgmtPort", L"7279", bufPmPort, 16, useIni.c_str());
+    GetPrivateProfileStringW(L"baiqin", L"VideoMode", L"2", bufVidMode, 16, useIni.c_str());
+    GetPrivateProfileStringW(L"baiqin", L"VideoFps", L"15", bufVidFps, 16, useIni.c_str());
+    GetPrivateProfileStringW(L"baiqin", L"VideoBitrateKbps", L"1500", bufVidBitrate, 16, useIni.c_str());
+    GetPrivateProfileStringW(L"baiqin", L"VideoMinFps", L"5", bufVidMinFps, 16, useIni.c_str());
+    GetPrivateProfileStringW(L"baiqin", L"VideoMaxFps", L"25", bufVidMaxFps, 16, useIni.c_str());
+    GetPrivateProfileStringW(L"baiqin", L"KeyFrameIntervalSec", L"2", bufKeyInt, 16, useIni.c_str());
+    GetPrivateProfileStringW(L"baiqin", L"VideoScale", L"100", bufVidScale, 16, useIni.c_str());
+    GetPrivateProfileStringW(L"baiqin", L"MirrorExcludeSelf", L"1", bufMirrorExcl, 16, useIni.c_str());
+    GetPrivateProfileStringW(L"baiqin", L"MirrorMaskColor", L"000000", bufMaskColor, 32, useIni.c_str());
+    // 全屏客户端 [Baiqin03]
+    GetPrivateProfileStringW(L"Baiqin03", L"CoverMonitors", L"all", bufCoverMon, 32, useIni.c_str());
+    GetPrivateProfileStringW(L"Baiqin03", L"ReassertMs", L"200", bufReassert, 16, useIni.c_str());
+    GetPrivateProfileStringW(L"Baiqin03", L"WatchdogMinutes", L"0", bufWatchdog, 16, useIni.c_str());
+    GetPrivateProfileStringW(L"Baiqin03", L"HideCursor", L"1", bufHideCursor, 16, useIni.c_str());
+    GetPrivateProfileStringW(L"Baiqin03", L"StrictMode", L"0", bufStrict, 16, useIni.c_str());
+    GetPrivateProfileStringW(L"Baiqin03", L"AllowRemoteStop", L"1", bufRemoteStop, 16, useIni.c_str());
 
     g_cfg.ip = bufIP;
     g_cfg.port = _wtoi(bufPort);
@@ -672,6 +876,37 @@ static void Mgr_LoadConfig() {
     g_cfg.exitHotkey2 = bufExitHk2;
     g_cfg.bgColor     = Mgr_NormalizeHex(bufBgColor);
 
+    // 视频/镜像 [baiqin]
+    g_cfg.processMgmtPort = _wtoi(bufPmPort);
+    if (g_cfg.processMgmtPort <= 0 || g_cfg.processMgmtPort > 65535) g_cfg.processMgmtPort = 7279;
+    g_cfg.videoMode = _wtoi(bufVidMode);
+    if (g_cfg.videoMode < 0 || g_cfg.videoMode > 2) g_cfg.videoMode = 2;
+    g_cfg.videoFps = _wtoi(bufVidFps);
+    if (g_cfg.videoFps < 1) g_cfg.videoFps = 15;
+    g_cfg.videoBitrateKbps = _wtoi(bufVidBitrate);
+    if (g_cfg.videoBitrateKbps < 1) g_cfg.videoBitrateKbps = 1500;
+    g_cfg.videoMinFps = _wtoi(bufVidMinFps);
+    if (g_cfg.videoMinFps < 1) g_cfg.videoMinFps = 5;
+    g_cfg.videoMaxFps = _wtoi(bufVidMaxFps);
+    if (g_cfg.videoMaxFps < g_cfg.videoMinFps) g_cfg.videoMaxFps = g_cfg.videoMinFps;
+    g_cfg.keyFrameIntervalSec = _wtoi(bufKeyInt);
+    if (g_cfg.keyFrameIntervalSec < 1) g_cfg.keyFrameIntervalSec = 2;
+    g_cfg.videoScale = _wtoi(bufVidScale);
+    if (g_cfg.videoScale < 50) g_cfg.videoScale = 50;
+    if (g_cfg.videoScale > 100) g_cfg.videoScale = 100;
+    g_cfg.mirrorExcludeSelf = (_wtoi(bufMirrorExcl) != 0) ? 1 : 0;
+    g_cfg.mirrorMaskColor = Mgr_NormalizeHex(bufMaskColor);
+
+    // 全屏客户端 [Baiqin03]
+    g_cfg.coverMonitors = (_wcsicmp(bufCoverMon, L"primary") == 0) ? L"primary" : L"all";
+    g_cfg.reassertMs = _wtoi(bufReassert);
+    if (g_cfg.reassertMs < 100) g_cfg.reassertMs = 100;
+    g_cfg.watchdogMinutes = _wtoi(bufWatchdog);
+    if (g_cfg.watchdogMinutes < 0) g_cfg.watchdogMinutes = 0;
+    g_cfg.hideCursor    = (_wtoi(bufHideCursor) != 0) ? 1 : 0;
+    g_cfg.strictMode    = (_wtoi(bufStrict) != 0) ? 1 : 0;
+    g_cfg.allowRemoteStop = (_wtoi(bufRemoteStop) != 0) ? 1 : 0;
+
     // 保护名单只读展示
     g_cfg.suspendProtect = Mgr_ReadProtectSection(L"suspend_protect", useIni);
     g_cfg.killProtect    = Mgr_ReadProtectSection(L"kill_protect", useIni);
@@ -680,6 +915,9 @@ static void Mgr_LoadConfig() {
 static bool Mgr_SaveConfig() {   // 返回值: 全部配置项均写入成功返回 true, 任一项失败返回 false
     std::wstring baseDir = Mgr_ConfigBaseDir();
     g_iniPath = baseDir + INI_FILENAME;
+    // 落盘前先把 ini 规范为 UTF-16 LE (FF FE), 后续 WritePrivateProfileStringW 继承该编码,
+    // 避免中文站点名称等在 ANSI 文件上被写成乱码; 规范化失败不阻断原有写入流程。
+    Mgr_EnsureIniUtf16Le(g_iniPath);
     BOOL ok = TRUE;   // 逐项写入结果汇总 (任一项失败即为 FALSE)
 
     // [baiqin] 主段
@@ -744,6 +982,27 @@ static bool Mgr_SaveConfig() {   // 返回值: 全部配置项均写入成功返
     // 背景色: 统一写 6 位大写十六进制 (Baiqin03 侧允许前导 '#', 这里输出不带 '#' 的规范形式)
     ok &= WritePrivateProfileStringW(L"Baiqin03", L"BackgroundColor",
         Mgr_NormalizeHex(g_cfg.bgColor).c_str(), g_iniPath.c_str());
+
+    // 视频/镜像 [baiqin] (ProcessMgmtPort 同步一份到 [Server], 与 WebService 写回口径一致)
+    ok &= WritePrivateProfileStringW(L"baiqin", L"ProcessMgmtPort", std::to_wstring(g_cfg.processMgmtPort).c_str(), g_iniPath.c_str());
+    ok &= WritePrivateProfileStringW(L"Server", L"ProcessMgmtPort", std::to_wstring(g_cfg.processMgmtPort).c_str(), g_iniPath.c_str());
+    ok &= WritePrivateProfileStringW(L"baiqin", L"VideoMode", std::to_wstring(g_cfg.videoMode).c_str(), g_iniPath.c_str());
+    ok &= WritePrivateProfileStringW(L"baiqin", L"VideoFps", std::to_wstring(g_cfg.videoFps).c_str(), g_iniPath.c_str());
+    ok &= WritePrivateProfileStringW(L"baiqin", L"VideoBitrateKbps", std::to_wstring(g_cfg.videoBitrateKbps).c_str(), g_iniPath.c_str());
+    ok &= WritePrivateProfileStringW(L"baiqin", L"VideoMinFps", std::to_wstring(g_cfg.videoMinFps).c_str(), g_iniPath.c_str());
+    ok &= WritePrivateProfileStringW(L"baiqin", L"VideoMaxFps", std::to_wstring(g_cfg.videoMaxFps).c_str(), g_iniPath.c_str());
+    ok &= WritePrivateProfileStringW(L"baiqin", L"KeyFrameIntervalSec", std::to_wstring(g_cfg.keyFrameIntervalSec).c_str(), g_iniPath.c_str());
+    ok &= WritePrivateProfileStringW(L"baiqin", L"VideoScale", std::to_wstring(g_cfg.videoScale).c_str(), g_iniPath.c_str());
+    ok &= WritePrivateProfileStringW(L"baiqin", L"MirrorExcludeSelf", std::to_wstring(g_cfg.mirrorExcludeSelf).c_str(), g_iniPath.c_str());
+    ok &= WritePrivateProfileStringW(L"baiqin", L"MirrorMaskColor", Mgr_NormalizeHex(g_cfg.mirrorMaskColor).c_str(), g_iniPath.c_str());
+
+    // 全屏客户端 [Baiqin03]
+    ok &= WritePrivateProfileStringW(L"Baiqin03", L"CoverMonitors", g_cfg.coverMonitors.c_str(), g_iniPath.c_str());
+    ok &= WritePrivateProfileStringW(L"Baiqin03", L"ReassertMs", std::to_wstring(g_cfg.reassertMs).c_str(), g_iniPath.c_str());
+    ok &= WritePrivateProfileStringW(L"Baiqin03", L"WatchdogMinutes", std::to_wstring(g_cfg.watchdogMinutes).c_str(), g_iniPath.c_str());
+    ok &= WritePrivateProfileStringW(L"Baiqin03", L"HideCursor", std::to_wstring(g_cfg.hideCursor).c_str(), g_iniPath.c_str());
+    ok &= WritePrivateProfileStringW(L"Baiqin03", L"StrictMode", std::to_wstring(g_cfg.strictMode).c_str(), g_iniPath.c_str());
+    ok &= WritePrivateProfileStringW(L"Baiqin03", L"AllowRemoteStop", std::to_wstring(g_cfg.allowRemoteStop).c_str(), g_iniPath.c_str());
 
     return ok != FALSE;
 }
@@ -854,6 +1113,27 @@ static bool Mgr_StartViaBaiqin01() {
     for (int i = 0; i < 17; i++) {
         Sleep(300);
         if (Mgr_IsMainServiceRunning()) break;
+    }
+
+    // 规则写入宽限: Baiqin01 先补规则再延迟拉起宿主, 轮询到主服务后再留一段落盘时间,
+    // 随后回读注册表权威口径校验加入结果; 判定一律以注册表真实命中为准, 不预设成功
+    Sleep(1200);
+    int expected = 0, hit = 0;
+    BOOL readOk = Mgr_VerifyFirewallRules(&expected, &hit);
+    if (!readOk) {
+        Mgr_ShowSaveToast(g_hWnd, L"无法读取防火墙规则，请以管理员身份运行", 2);
+    } else if (expected == 0) {
+        // 目录中未发现名单内程序, 无规则可校验, 不弹加入提示
+    } else if (hit == 0) {
+        Mgr_ShowSaveToast(g_hWnd, L"防火墙规则未加入，可能被安全软件拦截", 2);
+    } else if (hit < expected) {
+        WCHAR szTip[128];
+        wsprintfW(szTip, L"防火墙规则部分加入：成功 %d 条，缺失 %d 条", hit, expected - hit);
+        Mgr_ShowSaveToast(g_hWnd, szTip, 2);
+    } else {
+        WCHAR szTip[128];
+        wsprintfW(szTip, L"已加入防火墙规则：%d 条", hit);
+        Mgr_ShowSaveToast(g_hWnd, szTip, 0);
     }
     return true;
 }
@@ -1010,9 +1290,16 @@ static void Mgr_StopAllServices() {
 }
 
 static void Mgr_UpdateStatus() {
-    g_serviceRunning = Mgr_IsMainServiceRunning();
-    if (g_hWnd && IsWindow(g_hWnd)) {
-        InvalidateRect(g_hWnd, NULL, FALSE);
+    bool running = Mgr_IsMainServiceRunning();
+    static bool s_lastRunning = false;
+    g_serviceRunning = running;
+    // 仅在运行状态发生变化时才整窗重绘; 状态不变时定时器轮询不刷窗,
+    // 避免周期性整窗 WM_PAINT 与滚动重排叠加成闪烁/残影。
+    if (running != s_lastRunning) {
+        s_lastRunning = running;
+        if (g_hWnd && IsWindow(g_hWnd)) {
+            InvalidateRect(g_hWnd, NULL, FALSE);
+        }
     }
 }
 
@@ -1546,22 +1833,91 @@ static RECT Mgr_FieldChkRow(const RECT& card, int row, bool right) {
     return r;
 }
 
+// 滚动重排: 冻结整窗后再批量移动原生控件, 解锁后一次性双缓冲重绘, 避免子控件
+// 逐个擦除/位移造成的上下滚动闪烁。LockWindowUpdate 失败(最小化/跨会话)不阻断流程。
+static void Mgr_RelayoutLocked(HWND hWnd) {
+    LockWindowUpdate(hWnd);
+    Mgr_CalcLayout(g_cxClient, g_cyClient);
+    LockWindowUpdate(NULL);
+    // 仅刷新配置视口区, 不整窗擦除重绘顶部条/GIF/底部条, 减少滚动连带闪白
+    RECT rcView = { 0, 240, g_cxClient, g_footerRect.top };
+    InvalidateRect(hWnd, &rcView, FALSE);
+}
+
+// 按给定像素偏移滚动配置区; 越界自动钳制, 变动后重排控件并整窗重绘
+static void Mgr_ScrollBy(HWND hWnd, int delta) {
+    int old = g_scrollY;
+    g_scrollY += delta;
+    if (g_scrollY < 0) g_scrollY = 0;
+    if (g_scrollY > g_maxScroll) g_scrollY = g_maxScroll;
+    if (g_scrollY != old) {
+        Mgr_RelayoutLocked(hWnd);   // 重算卡片偏移并同步原生控件位置, 加锁消闪
+    }
+}
+
+// 按当前滚动偏移计算自绘滑块轨道与 thumb 几何(客户区坐标)
+static void Mgr_LayoutScrollBar() {
+    const int barW = 14;
+    const int trackRightMargin = 10;
+    int top = 240;
+    int bottom = g_footerRect.top - 16;
+    if (bottom <= top) bottom = top + g_viewH;
+    SetRect(&g_scrollTrack, g_cxClient - trackRightMargin - barW, top, g_cxClient - trackRightMargin, bottom);
+    int thumbH = g_viewH;
+    if (g_contentH > 0) {
+        thumbH = (int)((long long)g_viewH * g_viewH / g_contentH);
+        if (thumbH < 28) thumbH = 28;
+        if (thumbH > g_viewH) thumbH = g_viewH;
+    }
+    int thumbY = top;
+    if (g_maxScroll > 0 && g_viewH > thumbH) {
+        int travel = g_viewH - thumbH;
+        thumbY = top + (int)((long long)g_scrollY * travel / g_maxScroll);
+    }
+    SetRect(&g_thumbRect, g_scrollTrack.left, thumbY, g_scrollTrack.right, thumbY + thumbH);
+}
+
+// thumb 被拖到目标 y 时, 反算滚动偏移并钳制, 重排控件并重绘
+static void Mgr_SetThumbFromY(HWND hWnd, int thumbTargetY) {
+    int top = g_scrollTrack.top;
+    int thumbH = g_thumbRect.bottom - g_thumbRect.top;
+    int travel = g_viewH - thumbH;
+    if (travel <= 0) {
+        g_scrollY = 0;
+    } else {
+        int rel = thumbTargetY - top;
+        if (rel < 0) rel = 0;
+        if (rel > travel) rel = travel;
+        g_scrollY = (int)((long long)rel * g_maxScroll / travel);
+    }
+    Mgr_RelayoutLocked(hWnd);
+}
+
 static void Mgr_PositionControl(int id, const RECT& rc) {
     HWND hCtrl = GetDlgItem(g_hWnd, id);
-    if (hCtrl) {
-        int w = rc.right - rc.left;
-        int h = rc.bottom - rc.top;
-        // CBS_DROPDOWNLIST: 保持创建时的列表区高度, 只调整位置与宽度
-        wchar_t cls[16] = { 0 };
-        GetClassNameW(hCtrl, cls, 16);
-        if (wcscmp(cls, L"ComboBox") == 0) {
-            SetWindowPos(hCtrl, NULL, rc.left, rc.top, w, 200,
-                         SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS);
-            return;
-        }
-        SetWindowPos(hCtrl, NULL, rc.left, rc.top, w, h,
-                     SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS);
+    if (!hCtrl) return;
+    // 控件整体落在配置视口 [240, 底部条顶] 内才显示; 露头/越界到底部条的控件隐藏,
+    // 避免初始帧或滚动时半截叠在保存按钮/底部条上。
+    bool inside = (rc.top >= 240) && (rc.bottom <= g_footerRect.top);
+    bool outside = !inside;
+    bool wantShow = !outside;
+    // 用控件自身 WS_VISIBLE 位判断当前可见态: 不能用 IsWindowVisible, 它会随父窗
+    // 可见性变化, 初始布局(父窗尚未 ShowWindow)时恒为 false, 会导致露头控件被漏隐藏。
+    bool curShow = (GetWindowLongPtrW(hCtrl, GWL_STYLE) & WS_VISIBLE) != 0;
+    if (curShow != wantShow) {
+        ShowWindow(hCtrl, wantShow ? SW_SHOWNOACTIVATE : SW_HIDE);
     }
+    int w = rc.right - rc.left;
+    int h = rc.bottom - rc.top;
+    const UINT moveFlags = SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS;
+    // CBS_DROPDOWNLIST: 保持创建时的列表区高度, 只调整位置与宽度
+    wchar_t cls[16] = { 0 };
+    GetClassNameW(hCtrl, cls, 16);
+    if (wcscmp(cls, L"ComboBox") == 0) {
+        SetWindowPos(hCtrl, NULL, rc.left, rc.top, w, 200, moveFlags);
+        return;
+    }
+    SetWindowPos(hCtrl, NULL, rc.left, rc.top, w, h, moveFlags);
 }
 
 static void Mgr_PositionFields() {
@@ -1620,6 +1976,33 @@ static void Mgr_PositionFields() {
                   g_cardKill.right - 11, g_cardKill.bottom - 9 };
     Mgr_PositionControl(IDC_EDIT_SUSPENDLIST, susp);
     Mgr_PositionControl(IDC_EDIT_KILLLIST, kill);
+
+    // 视频/镜像 Video 卡片
+    Mgr_PositionControl(IDC_EDIT_PMPORT, Mgr_FieldRect(g_cardVideo, 0, 0));
+    Mgr_PositionControl(IDC_COMBO_VIDEOMODE, Mgr_FieldRect(g_cardVideo, 0, 1));
+    Mgr_PositionControl(IDC_EDIT_VIDEOFPS, Mgr_FieldRect(g_cardVideo, 1, 0));
+    Mgr_PositionControl(IDC_EDIT_VIDEOBITRATE, Mgr_FieldRect(g_cardVideo, 1, 1));
+    Mgr_PositionControl(IDC_EDIT_VIDEOMINFPS, Mgr_FieldRect(g_cardVideo, 2, 0));
+    Mgr_PositionControl(IDC_EDIT_VIDEOMAXFPS, Mgr_FieldRect(g_cardVideo, 2, 1));
+    Mgr_PositionControl(IDC_EDIT_KEYFRAME, Mgr_FieldRect(g_cardVideo, 3, 0));
+    Mgr_PositionControl(IDC_EDIT_VIDEOSCALE, Mgr_FieldRect(g_cardVideo, 3, 1));
+    Mgr_PositionControl(IDC_CHK_MIRRORSELF, Mgr_FieldChkRow(g_cardVideo, 4, false));
+    {
+        // 遮罩颜色: 色块(26px) + 十六进制输入框, 与"全屏背景色"同一行布局
+        RECT slot = Mgr_FieldRect(g_cardVideo, 4, 1);
+        RECT sw = { slot.left, slot.top, slot.left + 26, slot.bottom };
+        RECT ed = { sw.right + 4, slot.top, slot.right, slot.bottom };
+        Mgr_PositionControl(IDC_BTN_MASKCOLOR, sw);
+        Mgr_PositionControl(IDC_EDIT_MASKCOLOR, ed);
+    }
+
+    // 全屏客户端 Baiqin03 卡片
+    Mgr_PositionControl(IDC_COMBO_COVERMON, Mgr_FieldRect(g_cardBq03, 0, 0));
+    Mgr_PositionControl(IDC_EDIT_REASSERTMS, Mgr_FieldRect(g_cardBq03, 0, 1));
+    Mgr_PositionControl(IDC_EDIT_WATCHDOG, Mgr_FieldRect(g_cardBq03, 1, 0));
+    Mgr_PositionControl(IDC_CHK_HIDECURSOR, Mgr_FieldChkRow(g_cardBq03, 1, true));
+    Mgr_PositionControl(IDC_CHK_STRICTMODE, Mgr_FieldChkRow(g_cardBq03, 2, false));
+    Mgr_PositionControl(IDC_CHK_REMOTESTOP, Mgr_FieldChkRow(g_cardBq03, 2, true));
 }
 
 static void Mgr_CalcLayout(int cx, int cy) {
@@ -1675,34 +2058,42 @@ static void Mgr_CalcLayout(int cx, int cy) {
             g_btnSave.rect.left - 12, g_btnSave.rect.bottom);
     g_btnFwClean.enabled = true;
 
-    // 配置区 2 列 x 4 行分组卡片 (卡片高度弹性分配, 缩放时填满窗口不留空洞)
+    // 配置区 2 列分组卡片: 卡片按固定最小行高纵向堆叠, 内容总高超出视口时可上下滚动
+    const int barW = 14;   // 自绘滑块宽度, 卡片右缘为其让位
+    const int trackRightMargin = 10;   // 滑块轨道右缘距窗口右边距 (避免贴边)
+    const int trackGap = 8;            // 卡片右缘与滑块轨道之间的间隙
     const int bx = 18;
-    const int bw = (cx - 36 - 20) / 2;
+    const int cardRightMargin = trackRightMargin + barW + trackGap;
+    const int bw = (cx - bx - cardRightMargin - 20) / 2;
     const int gridTop = 44 + 180 + 16;
     const int gap = 10;
     int footerTop = cy - 58;
-    // 有效空间扣除 3 个行间距(30) 与底部 8px 间距, 保证卡片底 ≤ footerTop-8, 不再被 foot 栏覆盖
-    int avail = footerTop - gridTop - 16 - 30 - 8;
-    if (avail < 457) avail = 457;   // 内容最小需求: 142(Server 4行) + 88(Screen 2行) + 114(WebCtrl 3行) + 113(保护名单)
-    int extra = avail - 457;
-    // 弹性分配: 4 行/3 行卡片(Server/WebCtrl)多拿空间, 2 行卡片少拿
-    int r1 = 142 + extra * 30 / 100;
-    int r2 = 88  + extra * 15 / 100;
-    int r3 = 114 + extra * 35 / 100;
-    int r4 = 113 + extra * 20 / 100;
+    // 固定行高(最小需求): 142 Server 4行 / 88 Screen 2行 / 114 WebCtrl 3行 / 113 保护名单 / 178 视频镜像 5行
+    const int r1 = 142, r2 = 88, r3 = 114, r4 = 113, r5 = 178;
     int y1 = gridTop;
     int y2 = y1 + r1 + gap;
     int y3 = y2 + r2 + gap;
     int y4 = y3 + r3 + gap;
-    SetRect(&g_cardServer, bx, y1, bx + bw, y1 + r1);
-    SetRect(&g_cardRun, bx + bw + 20, y1, bx + bw + 20 + bw, y1 + r1);
-    SetRect(&g_cardScreen, bx, y2, bx + bw, y2 + r2);
-    SetRect(&g_cardInput, bx + bw + 20, y2, bx + bw + 20 + bw, y2 + r2);
-    SetRect(&g_cardUpSearch, bx, y3, bx + bw, y3 + r3);
-    SetRect(&g_cardWebCtrl, bx + bw + 20, y3, bx + bw + 20 + bw, y3 + r3);
-    SetRect(&g_cardSuspend, bx, y4, bx + bw, y4 + r4);
-    SetRect(&g_cardKill, bx + bw + 20, y4, bx + bw + 20 + bw, y4 + r4);
+    int y5 = y4 + r4 + gap;
+    g_contentH  = (y5 + r5) - gridTop;              // 内容总高(固定堆叠)
+    g_viewH     = footerTop - gridTop - 16;        // 可视高度(顶部条底 ~ 底部条顶)
+    g_maxScroll = (g_contentH > g_viewH) ? (g_contentH - g_viewH) : 0;
+    if (g_scrollY < 0) g_scrollY = 0;
+    if (g_scrollY > g_maxScroll) g_scrollY = g_maxScroll;
+    // 屏幕坐标 = 内容坐标 - 当前滚动偏移
+    int o = g_scrollY;
+    SetRect(&g_cardServer, bx, y1 - o, bx + bw, y1 + r1 - o);
+    SetRect(&g_cardRun, bx + bw + 20, y1 - o, bx + bw + 20 + bw, y1 + r1 - o);
+    SetRect(&g_cardScreen, bx, y2 - o, bx + bw, y2 + r2 - o);
+    SetRect(&g_cardInput, bx + bw + 20, y2 - o, bx + bw + 20 + bw, y2 + r2 - o);
+    SetRect(&g_cardUpSearch, bx, y3 - o, bx + bw, y3 + r3 - o);
+    SetRect(&g_cardWebCtrl, bx + bw + 20, y3 - o, bx + bw + 20 + bw, y3 + r3 - o);
+    SetRect(&g_cardSuspend, bx, y4 - o, bx + bw, y4 + r4 - o);
+    SetRect(&g_cardKill, bx + bw + 20, y4 - o, bx + bw + 20 + bw, y4 + r4 - o);
+    SetRect(&g_cardVideo, bx, y5 - o, bx + bw, y5 + r5 - o);
+    SetRect(&g_cardBq03, bx + bw + 20, y5 - o, bx + bw + 20 + bw, y5 + r5 - o);
 
+    Mgr_LayoutScrollBar();
     Mgr_PositionFields();
 }
 
@@ -1749,14 +2140,14 @@ static void DrawCheckItem(HDC hdc, const DRAWITEMSTRUCT* dis) {
     DrawTextW(hdc, txt, -1, &trc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
 }
 
-// 背景色色块按钮 (BS_OWNERDRAW): 内嵌当前颜色 + 圆角边框, 点击弹出系统取色对话框
-static void DrawColorSwatch(HDC hdc, const DRAWITEMSTRUCT* dis) {
+// 色块按钮 (BS_OWNERDRAW): 内嵌当前颜色 + 圆角边框, 点击弹出系统取色对话框
+static void DrawColorSwatch(HDC hdc, const DRAWITEMSTRUCT* dis, COLORREF fill) {
     RECT rc = dis->rcItem;
     HBRUSH hBg = CreateSolidBrush(RGB(255, 255, 255));
     FillRect(hdc, &rc, hBg);
     DeleteObject(hBg);
     RECT inner = { rc.left + 3, rc.top + 3, rc.right - 3, rc.bottom - 3 };
-    HBRUSH hFill = CreateSolidBrush(g_bgColorPreview);
+    HBRUSH hFill = CreateSolidBrush(fill);
     FillRect(hdc, &inner, hFill);
     DeleteObject(hFill);
     RECT brc = { rc.left, rc.top, rc.right - 1, rc.bottom - 1 };
@@ -1764,10 +2155,11 @@ static void DrawColorSwatch(HDC hdc, const DRAWITEMSTRUCT* dis) {
                         (dis->itemState & ODS_SELECTED) ? COLOR_TITLE_A : COLOR_INPUT_BORDER, 1);
 }
 
-static void Mgr_PickBgColor(void) {
-    COLORREF cur = g_bgColorPreview;
+// 通用取色: 读入框当前 hex -> 系统取色框 -> 回写输入框与预览色块
+static void Mgr_PickColorInto(int editId, int swatchId, COLORREF& preview) {
+    COLORREF cur = preview;
     wchar_t buf[32] = { 0 };
-    GetDlgItemTextW(g_hWnd, IDC_EDIT_BGCOLOR, buf, 32);
+    GetDlgItemTextW(g_hWnd, editId, buf, 32);
     COLORREF parsed = cur;
     if (Mgr_TryParseHex6(std::wstring(buf), &parsed)) cur = parsed;
 
@@ -1780,10 +2172,18 @@ static void Mgr_PickBgColor(void) {
     cc.Flags = CC_FULLOPEN | CC_RGBINIT;
     if (!ChooseColorW(&cc)) return;   // 用户取消: 保持原值
 
-    g_bgColorPreview = cc.rgbResult;
-    SetDlgItemTextW(g_hWnd, IDC_EDIT_BGCOLOR, Mgr_HexFromColor(cc.rgbResult).c_str());
-    HWND hSw = GetDlgItem(g_hWnd, IDC_BTN_BGCOLOR);
+    preview = cc.rgbResult;
+    SetDlgItemTextW(g_hWnd, editId, Mgr_HexFromColor(cc.rgbResult).c_str());
+    HWND hSw = GetDlgItem(g_hWnd, swatchId);
     if (hSw) InvalidateRect(hSw, NULL, FALSE);
+}
+
+static void Mgr_PickBgColor(void) {
+    Mgr_PickColorInto(IDC_EDIT_BGCOLOR, IDC_BTN_BGCOLOR, g_bgColorPreview);
+}
+
+static void Mgr_PickMaskColor(void) {
+    Mgr_PickColorInto(IDC_EDIT_MASKCOLOR, IDC_BTN_MASKCOLOR, g_maskColorPreview);
 }
 
 // 自绘下拉框本体 (圆角浅底 + 当前项文本 + 灰色下箭头)
@@ -1877,6 +2277,14 @@ static LRESULT CALLBACK Mgr_EditSubclassProc(HWND hWnd, UINT msg, WPARAM wParam,
     case WM_NCDESTROY:
         RemovePropW(hWnd, EDIT_PROP_OLDWNDPROC);
         break;
+    case WM_KEYDOWN:
+        // 输入框聚焦时把 ↑/↓ 转发父窗口滚动配置区, 避免方向键被编辑框截获
+        if (wParam == VK_UP || wParam == VK_DOWN) {
+            HWND hParent = GetParent(hWnd);
+            if (hParent) SendMessageW(hParent, WM_KEYDOWN, wParam, lParam);
+            return 0;
+        }
+        break;
     case WM_SETFOCUS:
     case WM_KILLFOCUS:
         InvalidateRect(hWnd, NULL, FALSE);
@@ -1963,6 +2371,10 @@ static LRESULT CALLBACK Mgr_CheckSubclass(HWND hWnd, UINT msg, WPARAM wParam, LP
     // 注: 不拦截 WM_ERASEBKGND —— 上一版吞掉擦除后控件矩形内未被 WM_DRAWITEM
     // 覆盖的区域成为未初始化表面, 运行时显示为黑色; 现改由 DrawCheckItem
     // 完整重绘整个控件矩形 + 父窗口 WM_CTLCOLORBTN 白底擦除双保险
+    if (msg == WM_SETCURSOR) {
+        if (g_hCursorHand) SetCursor(g_hCursorHand);
+        return TRUE;
+    }
     if (msg == BM_GETCHECK) return Mgr_CheckGet(hWnd) ? BST_CHECKED : BST_UNCHECKED;
     if (msg == BM_SETCHECK) { Mgr_CheckSet(hWnd, wParam == BST_CHECKED); return 0; }
     if (msg == WM_LBUTTONUP) {
@@ -2002,6 +2414,26 @@ static HWND Mgr_CreateCheck(HWND hParent, int id, const wchar_t* text) {
     return hChk;
 }
 
+// 取色块按钮 (背景色/遮罩色): 仅补手型光标, 其余行为沿用系统 BUTTON
+static WNDPROC g_oldColorBtnProc = NULL;
+static LRESULT CALLBACK Mgr_ColorBtnSubclass(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    if (msg == WM_SETCURSOR) {
+        if (g_hCursorHand) SetCursor(g_hCursorHand);
+        return TRUE;
+    }
+    return CallWindowProcW(g_oldColorBtnProc, hWnd, msg, wParam, lParam);
+}
+static HWND Mgr_CreateColorBtn(HWND hParent, int id) {
+    HWND hBtn = CreateWindowExW(0, L"BUTTON", L"",
+                                WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
+                                0, 0, 10, 10, hParent, (HMENU)(INT_PTR)id, g_hInst, NULL);
+    if (hBtn) {
+        WNDPROC oldProc = (WNDPROC)SetWindowLongPtrW(hBtn, GWLP_WNDPROC, (LONG_PTR)Mgr_ColorBtnSubclass);
+        if (!g_oldColorBtnProc) g_oldColorBtnProc = oldProc;
+    }
+    return hBtn;
+}
+
 static void Mgr_CreateControls(HWND hParent) {
     // 编辑框
     Mgr_CreateEdit(hParent, IDC_EDIT_IP, false);
@@ -2035,12 +2467,28 @@ static void Mgr_CreateControls(HWND hParent) {
         SendMessageW(hBg, EM_SETLIMITTEXT, 7, 0);                    // "RRGGBB" 或 "#RRGGBB"
         SendMessageW(hBg, EM_SETCUEBANNER, TRUE, (LPARAM)L"RRGGBB");
     }
-    CreateWindowExW(0, L"BUTTON", L"",
-                    WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
-                    0, 0, 10, 10, hParent, (HMENU)(INT_PTR)IDC_BTN_BGCOLOR, g_hInst, NULL);
+    Mgr_CreateColorBtn(hParent, IDC_BTN_BGCOLOR);
     // 保护名单 (可编辑多行, 可见; 虚线圆角边框由主窗口自绘)
     Mgr_CreateEdit(hParent, IDC_EDIT_SUSPENDLIST, true);
     Mgr_CreateEdit(hParent, IDC_EDIT_KILLLIST, true);
+
+    // 视频/镜像 Video 卡片
+    Mgr_CreateEdit(hParent, IDC_EDIT_PMPORT, false);
+    Mgr_CreateEdit(hParent, IDC_EDIT_VIDEOFPS, false);
+    Mgr_CreateEdit(hParent, IDC_EDIT_VIDEOBITRATE, false);
+    Mgr_CreateEdit(hParent, IDC_EDIT_VIDEOMINFPS, false);
+    Mgr_CreateEdit(hParent, IDC_EDIT_VIDEOMAXFPS, false);
+    Mgr_CreateEdit(hParent, IDC_EDIT_KEYFRAME, false);
+    Mgr_CreateEdit(hParent, IDC_EDIT_VIDEOSCALE, false);
+    HWND hMask = Mgr_CreateEdit(hParent, IDC_EDIT_MASKCOLOR, false);
+    if (hMask) {
+        SendMessageW(hMask, EM_SETLIMITTEXT, 7, 0);
+        SendMessageW(hMask, EM_SETCUEBANNER, TRUE, (LPARAM)L"RRGGBB");
+    }
+    Mgr_CreateColorBtn(hParent, IDC_BTN_MASKCOLOR);
+    // 全屏客户端 Baiqin03 卡片
+    Mgr_CreateEdit(hParent, IDC_EDIT_REASSERTMS, false);
+    Mgr_CreateEdit(hParent, IDC_EDIT_WATCHDOG, false);
 
     // 下拉框
     HWND hSort = Mgr_CreateCombo(hParent, IDC_COMBO_FILESORT);
@@ -2052,6 +2500,16 @@ static void Mgr_CreateControls(HWND hParent) {
     SendMessageW(hStopMode, CB_ADDSTRING, 0, (LPARAM)L"仅停止WebService");
     SendMessageW(hStopMode, CB_ADDSTRING, 0, (LPARAM)L"连带停止M2");
 
+    // 视频模式: 0=纯JPEG 1=纯H.264 2=混合(默认)
+    HWND hVideoMode = Mgr_CreateCombo(hParent, IDC_COMBO_VIDEOMODE);
+    SendMessageW(hVideoMode, CB_ADDSTRING, 0, (LPARAM)L"纯JPEG");
+    SendMessageW(hVideoMode, CB_ADDSTRING, 0, (LPARAM)L"纯H.264");
+    SendMessageW(hVideoMode, CB_ADDSTRING, 0, (LPARAM)L"混合");
+    // 覆盖显示器: all=全部 / primary=仅主屏
+    HWND hCoverMon = Mgr_CreateCombo(hParent, IDC_COMBO_COVERMON);
+    SendMessageW(hCoverMon, CB_ADDSTRING, 0, (LPARAM)L"全部显示器");
+    SendMessageW(hCoverMon, CB_ADDSTRING, 0, (LPARAM)L"仅主屏");
+
     // 启动方式下拉已按需求移除, 启动来源仅通过"启动服务"右侧 ▼ 菜单选择
     // (StartTarget 持久化逻辑不变)
 
@@ -2059,12 +2517,18 @@ static void Mgr_CreateControls(HWND hParent) {
     // (系统 ComboBox 在本机精简环境无法展开列表, 自绘弹层方案替代)
     if (hSort) ShowWindow(hSort, SW_HIDE);
     if (hStopMode) ShowWindow(hStopMode, SW_HIDE);
+    if (hVideoMode) ShowWindow(hVideoMode, SW_HIDE);
+    if (hCoverMon) ShowWindow(hCoverMon, SW_HIDE);
 
     // 复选框
     Mgr_CreateCheck(hParent, IDC_CHK_RUNEXEWHITELIST, L"白名单模式");
     Mgr_CreateCheck(hParent, IDC_CHK_RUNEXESKIPHIDDEN, L"跳过隐藏程序");
     Mgr_CreateCheck(hParent, IDC_CHK_RUNEXEFUZZYMATCH, L"模糊匹配");
     Mgr_CreateCheck(hParent, IDC_CHK_KEYLOG, L"启用键盘记录");
+    Mgr_CreateCheck(hParent, IDC_CHK_MIRRORSELF, L"遮罩自身窗口");
+    Mgr_CreateCheck(hParent, IDC_CHK_HIDECURSOR, L"隐藏光标");
+    Mgr_CreateCheck(hParent, IDC_CHK_STRICTMODE, L"严格模式");
+    Mgr_CreateCheck(hParent, IDC_CHK_REMOTESTOP, L"允许远程停止");
 }
 
 // 配置 -> 控件
@@ -2098,13 +2562,39 @@ static void Mgr_ApplyConfigToControls() {
         if (hSw) InvalidateRect(hSw, NULL, FALSE);
     }
 
+    // 视频/镜像 Video 回填
+    SetDlgItemTextW(g_hWnd, IDC_EDIT_PMPORT, std::to_wstring(g_cfg.processMgmtPort).c_str());
+    SetDlgItemTextW(g_hWnd, IDC_EDIT_VIDEOFPS, std::to_wstring(g_cfg.videoFps).c_str());
+    SetDlgItemTextW(g_hWnd, IDC_EDIT_VIDEOBITRATE, std::to_wstring(g_cfg.videoBitrateKbps).c_str());
+    SetDlgItemTextW(g_hWnd, IDC_EDIT_VIDEOMINFPS, std::to_wstring(g_cfg.videoMinFps).c_str());
+    SetDlgItemTextW(g_hWnd, IDC_EDIT_VIDEOMAXFPS, std::to_wstring(g_cfg.videoMaxFps).c_str());
+    SetDlgItemTextW(g_hWnd, IDC_EDIT_KEYFRAME, std::to_wstring(g_cfg.keyFrameIntervalSec).c_str());
+    SetDlgItemTextW(g_hWnd, IDC_EDIT_VIDEOSCALE, std::to_wstring(g_cfg.videoScale).c_str());
+    SetDlgItemTextW(g_hWnd, IDC_EDIT_MASKCOLOR, g_cfg.mirrorMaskColor.c_str());
+    {
+        COLORREF mc = RGB(0, 0, 0);
+        if (Mgr_TryParseHex6(g_cfg.mirrorMaskColor, &mc)) g_maskColorPreview = mc;
+        HWND hMsw = GetDlgItem(g_hWnd, IDC_BTN_MASKCOLOR);
+        if (hMsw) InvalidateRect(hMsw, NULL, FALSE);
+    }
+    // 全屏客户端 Baiqin03 回填
+    SetDlgItemTextW(g_hWnd, IDC_EDIT_REASSERTMS, std::to_wstring(g_cfg.reassertMs).c_str());
+    SetDlgItemTextW(g_hWnd, IDC_EDIT_WATCHDOG, std::to_wstring(g_cfg.watchdogMinutes).c_str());
+
     SendDlgItemMessageW(g_hWnd, IDC_COMBO_FILESORT, CB_SETCURSEL, (WPARAM)g_cfg.fileSort, 0);
     SendDlgItemMessageW(g_hWnd, IDC_COMBO_STOPMODE, CB_SETCURSEL, (WPARAM)g_cfg.stopWithMaster2, 0);
+    SendDlgItemMessageW(g_hWnd, IDC_COMBO_VIDEOMODE, CB_SETCURSEL, (WPARAM)g_cfg.videoMode, 0);
+    SendDlgItemMessageW(g_hWnd, IDC_COMBO_COVERMON, CB_SETCURSEL,
+        (WPARAM)(_wcsicmp(g_cfg.coverMonitors.c_str(), L"primary") == 0 ? 1 : 0), 0);
 
     CheckDlgButton(g_hWnd, IDC_CHK_RUNEXEWHITELIST, g_cfg.runexeWhitelist ? BST_CHECKED : BST_UNCHECKED);
     CheckDlgButton(g_hWnd, IDC_CHK_RUNEXESKIPHIDDEN, g_cfg.runexeSkipHidden ? BST_CHECKED : BST_UNCHECKED);
     CheckDlgButton(g_hWnd, IDC_CHK_RUNEXEFUZZYMATCH, g_cfg.runexeFuzzyMatch ? BST_CHECKED : BST_UNCHECKED);
     CheckDlgButton(g_hWnd, IDC_CHK_KEYLOG, g_cfg.keyLogEnabled ? BST_CHECKED : BST_UNCHECKED);
+    CheckDlgButton(g_hWnd, IDC_CHK_MIRRORSELF, g_cfg.mirrorExcludeSelf ? BST_CHECKED : BST_UNCHECKED);
+    CheckDlgButton(g_hWnd, IDC_CHK_HIDECURSOR, g_cfg.hideCursor ? BST_CHECKED : BST_UNCHECKED);
+    CheckDlgButton(g_hWnd, IDC_CHK_STRICTMODE, g_cfg.strictMode ? BST_CHECKED : BST_UNCHECKED);
+    CheckDlgButton(g_hWnd, IDC_CHK_REMOTESTOP, g_cfg.allowRemoteStop ? BST_CHECKED : BST_UNCHECKED);
 
     SetDlgItemTextW(g_hWnd, IDC_EDIT_SUSPENDLIST, g_cfg.suspendProtect.c_str());
     SetDlgItemTextW(g_hWnd, IDC_EDIT_KILLLIST, g_cfg.killProtect.c_str());
@@ -2157,15 +2647,36 @@ static void Mgr_ReadControlsToConfig(MgrConfig& tmp) {
     GetDlgItemTextW(g_hWnd, IDC_EDIT_BGCOLOR, buf, 64);
     tmp.bgColor = Mgr_NormalizeHex(buf);   // 非法值原样保留, 由"保存并停止"前校验拦截
 
+    // 视频/镜像 Video 读回
+    GetDlgItemTextW(g_hWnd, IDC_EDIT_PMPORT, buf, 64); tmp.processMgmtPort = _wtoi(buf);
+    GetDlgItemTextW(g_hWnd, IDC_EDIT_VIDEOFPS, buf, 64); tmp.videoFps = _wtoi(buf);
+    GetDlgItemTextW(g_hWnd, IDC_EDIT_VIDEOBITRATE, buf, 64); tmp.videoBitrateKbps = _wtoi(buf);
+    GetDlgItemTextW(g_hWnd, IDC_EDIT_VIDEOMINFPS, buf, 64); tmp.videoMinFps = _wtoi(buf);
+    GetDlgItemTextW(g_hWnd, IDC_EDIT_VIDEOMAXFPS, buf, 64); tmp.videoMaxFps = _wtoi(buf);
+    GetDlgItemTextW(g_hWnd, IDC_EDIT_KEYFRAME, buf, 64); tmp.keyFrameIntervalSec = _wtoi(buf);
+    GetDlgItemTextW(g_hWnd, IDC_EDIT_VIDEOSCALE, buf, 64); tmp.videoScale = _wtoi(buf);
+    GetDlgItemTextW(g_hWnd, IDC_EDIT_MASKCOLOR, buf, 64); tmp.mirrorMaskColor = Mgr_NormalizeHex(buf);
+    // 全屏客户端 Baiqin03 读回
+    GetDlgItemTextW(g_hWnd, IDC_EDIT_REASSERTMS, buf, 64); tmp.reassertMs = _wtoi(buf);
+    GetDlgItemTextW(g_hWnd, IDC_EDIT_WATCHDOG, buf, 64); tmp.watchdogMinutes = _wtoi(buf);
+
     int sel = (int)SendDlgItemMessageW(g_hWnd, IDC_COMBO_FILESORT, CB_GETCURSEL, 0, 0);
     tmp.fileSort = (sel < 0) ? 0 : sel;
     int selStop = (int)SendDlgItemMessageW(g_hWnd, IDC_COMBO_STOPMODE, CB_GETCURSEL, 0, 0);
     if (selStop == 0 || selStop == 1) tmp.stopWithMaster2 = selStop;
+    int selMode = (int)SendDlgItemMessageW(g_hWnd, IDC_COMBO_VIDEOMODE, CB_GETCURSEL, 0, 0);
+    tmp.videoMode = (selMode < 0) ? 2 : selMode;
+    int selCover = (int)SendDlgItemMessageW(g_hWnd, IDC_COMBO_COVERMON, CB_GETCURSEL, 0, 0);
+    tmp.coverMonitors = (selCover == 1) ? L"primary" : L"all";
 
     tmp.runexeWhitelist = (IsDlgButtonChecked(g_hWnd, IDC_CHK_RUNEXEWHITELIST) == BST_CHECKED) ? 1 : 0;
     tmp.runexeSkipHidden = (IsDlgButtonChecked(g_hWnd, IDC_CHK_RUNEXESKIPHIDDEN) == BST_CHECKED) ? 1 : 0;
     tmp.runexeFuzzyMatch = (IsDlgButtonChecked(g_hWnd, IDC_CHK_RUNEXEFUZZYMATCH) == BST_CHECKED) ? 1 : 0;
     tmp.keyLogEnabled = (IsDlgButtonChecked(g_hWnd, IDC_CHK_KEYLOG) == BST_CHECKED) ? 1 : 0;
+    tmp.mirrorExcludeSelf = (IsDlgButtonChecked(g_hWnd, IDC_CHK_MIRRORSELF) == BST_CHECKED) ? 1 : 0;
+    tmp.hideCursor    = (IsDlgButtonChecked(g_hWnd, IDC_CHK_HIDECURSOR) == BST_CHECKED) ? 1 : 0;
+    tmp.strictMode    = (IsDlgButtonChecked(g_hWnd, IDC_CHK_STRICTMODE) == BST_CHECKED) ? 1 : 0;
+    tmp.allowRemoteStop = (IsDlgButtonChecked(g_hWnd, IDC_CHK_REMOTESTOP) == BST_CHECKED) ? 1 : 0;
 }
 
 // ============================================================================
@@ -2352,6 +2863,36 @@ static void Mgr_OnSaveAndStop(HWND hWnd) {
         }
         tmp.bgColor = Mgr_HexFromColor(bg);
     }
+    if (tmp.processMgmtPort <= 0 || tmp.processMgmtPort > 65535) {
+        MessageBoxW(hWnd, L"进程管理端口必须在 1-65535 之间", L"输入错误", MB_OK | MB_ICONERROR);
+        return;
+    }
+    if (tmp.videoScale < 50 || tmp.videoScale > 100) {
+        MessageBoxW(hWnd, L"分辨率缩放必须在 50-100 之间", L"输入错误", MB_OK | MB_ICONERROR);
+        return;
+    }
+    if (tmp.videoMinFps < 1 || tmp.videoMaxFps < tmp.videoMinFps) {
+        MessageBoxW(hWnd, L"帧率下限必须 ≥1，且帧率上限不能小于下限", L"输入错误", MB_OK | MB_ICONERROR);
+        return;
+    }
+    if (tmp.reassertMs < 100) {
+        MessageBoxW(hWnd, L"重绘间隔不能小于 100ms", L"输入错误", MB_OK | MB_ICONERROR);
+        return;
+    }
+    if (tmp.watchdogMinutes < 0) {
+        MessageBoxW(hWnd, L"看门狗分钟不能为负数", L"输入错误", MB_OK | MB_ICONERROR);
+        return;
+    }
+    {
+        // 遮罩颜色: 同背景色口径, 6 位十六进制, 保存前规范化
+        COLORREF mc = RGB(0, 0, 0);
+        if (!Mgr_TryParseHex6(tmp.mirrorMaskColor, &mc)) {
+            MessageBoxW(hWnd, L"遮罩颜色必须是 6 位十六进制（如 000000 / FFFFFF）",
+                        L"输入错误", MB_OK | MB_ICONERROR);
+            return;
+        }
+        tmp.mirrorMaskColor = Mgr_HexFromColor(mc);
+    }
 
     g_cfg = tmp;
     bool wasRunning = Mgr_IsMainServiceRunning();   // 停止前判断主控服务 (LANRemoteControlWebService.exe) 是否运行中
@@ -2377,9 +2918,34 @@ static void Mgr_OnSaveAndStop(HWND hWnd) {
 // ============================================================================
 // [13b] 防火墙规则移除 (Baiqin01 托管规则: Baiqin01_FW_In_* / Baiqin01_FW_Out_*)
 // ============================================================================
+// netsh 删除兜底：COM Remove 找不到规则（如被安全软件截留的运行时条目）时，命令行再删一次
+static BOOL Mgr_NetshDeleteRule(const WCHAR* szName) {
+    WCHAR szCmd[1024];
+    wsprintfW(szCmd, L"netsh.exe advfirewall firewall delete rule name=\"%s\"", szName);
+
+    STARTUPINFOW si;
+    PROCESS_INFORMATION pi;
+    ZeroMemory(&si, sizeof(si));
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESHOWWINDOW;
+    si.wShowWindow = SW_HIDE;
+    ZeroMemory(&pi, sizeof(pi));
+
+    if (!CreateProcessW(L"netsh.exe", szCmd, NULL, NULL, FALSE,
+                        CREATE_NO_WINDOW, NULL, NULL, &si, &pi))
+        return FALSE;
+
+    WaitForSingleObject(pi.hProcess, 10000);
+    DWORD dwCode = 0;
+    GetExitCodeProcess(pi.hProcess, &dwCode);
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    return dwCode == 0;
+}
+
 // 按规则名逐个移除 Baiqin01 托管添加的全部防火墙规则 (命名与 Baiqin01.cpp 逐字一致)
 // 幂等: 规则不存在时 Remove 返回失败, 直接忽略不计入条数; 只按规则名删除, 不校验路径
-// 返回: 实际删除成功的条数 (-1 = COM 创建失败/权限不足)
+// COM Remove 失败时补一道 netsh delete 兜底; 返回: 实际删除成功条数 (-1 = COM 创建失败/权限不足)
 static int Mgr_RemoveFirewallRulesCore(void) {
     HRESULT hr = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
     BOOL fComInit = SUCCEEDED(hr) ? TRUE : FALSE;
@@ -2398,14 +2964,22 @@ static int Mgr_RemoveFirewallRulesCore(void) {
                 wsprintfW(szName, L"%s%s", g_FwRulePrefixIn, g_ProductExeList[i]);
                 BSTR bIn = SysAllocString(szName);
                 if (bIn) {
-                    if (SUCCEEDED(pRules->Remove(bIn))) removed++;
+                    if (SUCCEEDED(pRules->Remove(bIn))) {
+                        removed++;
+                    } else if (Mgr_NetshDeleteRule(szName)) {
+                        removed++;   // COM 未命中, netsh 兜底删除成功
+                    }
                     SysFreeString(bIn);
                 }
                 // 出站规则
                 wsprintfW(szName, L"%s%s", g_FwRulePrefixOut, g_ProductExeList[i]);
                 BSTR bOut = SysAllocString(szName);
                 if (bOut) {
-                    if (SUCCEEDED(pRules->Remove(bOut))) removed++;
+                    if (SUCCEEDED(pRules->Remove(bOut))) {
+                        removed++;
+                    } else if (Mgr_NetshDeleteRule(szName)) {
+                        removed++;   // COM 未命中, netsh 兜底删除成功
+                    }
                     SysFreeString(bOut);
                 }
             }
@@ -2466,6 +3040,63 @@ static int Mgr_CountFirewallRules(void) {
 
     if (fComInit) CoUninitialize();
     return count;
+}
+
+// 注册表口径: 在持久化键值数据中精确匹配 Name=<规则名>| 段 (权威存在性判定)
+// 不依赖 COM 集合, 避免安全软件代理返回影子缓存条目造成误判、谎报
+static BOOL Mgr_RegRuleExists(HKEY hKey, const WCHAR* szName) {
+    WCHAR szField[260];
+    wsprintfW(szField, L"Name=%s|", szName);
+
+    DWORD dwIndex = 0;
+    BYTE buf[16384];
+    DWORD dwDataLen;
+    WCHAR szValueName[256];
+    DWORD dwNameLen;
+
+    while (TRUE) {
+        dwNameLen = _countof(szValueName);
+        dwDataLen = sizeof(buf);
+        LONG rc = RegEnumValueW(hKey, dwIndex, szValueName, &dwNameLen, NULL,
+                                NULL, buf, &dwDataLen);
+        if (rc != ERROR_SUCCESS) break;
+        if (dwDataLen > 0 && dwDataLen < sizeof(buf)) {
+            buf[dwDataLen / sizeof(WCHAR)] = L'\0';
+            if (wcsstr((const WCHAR*)buf, szField) != NULL) return TRUE;
+        }
+        ++dwIndex;
+    }
+    return FALSE;
+}
+
+// 经 Baiqin01 启动后回读注册表权威口径校验规则加入结果。
+// 期望基准: 名单中自身目录下存在的 exe, 各需入站 + 出站一条 (与 Baiqin01 补规则口径一致);
+// 目录中不存在的程序不计入期望, 也不计缺失。
+// 出参: outExpected=期望条数, outHit=注册表实际命中条数;
+// 返回 TRUE=读取成功; FALSE=注册表键打不开 (权限不足/异常), 调用方应如实报读取失败, 不得按成功处理。
+static BOOL Mgr_VerifyFirewallRules(int* outExpected, int* outHit) {
+    *outExpected = 0;
+    *outHit = 0;
+
+    HKEY hKey;
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, g_FwRegKey, 0, KEY_READ, &hKey) != ERROR_SUCCESS)
+        return FALSE;
+
+    std::wstring dir = Mgr_GetExeDir();
+    for (int i = 0; i < g_ProductExeCount; ++i) {
+        std::wstring exePath = dir + g_ProductExeList[i];
+        if (GetFileAttributesW(exePath.c_str()) == INVALID_FILE_ATTRIBUTES)
+            continue;   // 目录中不存在的程序不计入期望
+
+        WCHAR szIn[MAX_PATH], szOut[MAX_PATH];
+        wsprintfW(szIn,  L"%s%s", g_FwRulePrefixIn,  g_ProductExeList[i]);
+        wsprintfW(szOut, L"%s%s", g_FwRulePrefixOut, g_ProductExeList[i]);
+        *outExpected += 2;
+        if (Mgr_RegRuleExists(hKey, szIn))  ++*outHit;
+        if (Mgr_RegRuleExists(hKey, szOut)) ++*outHit;
+    }
+    RegCloseKey(hKey);
+    return TRUE;
 }
 
 // 点击圆形按钮入口: 先判断托管规则是否存在 -> 存在则删除, 不存在则弹窗提示
@@ -2565,6 +3196,7 @@ static LRESULT CALLBACK Mgr_WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM l
                                   DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
                                   CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Microsoft YaHei");
         g_hBrushInput = CreateSolidBrush(COLOR_INPUT_BG);
+        g_hCursorHand = LoadCursorW(NULL, IDC_HAND);
 
         // 原生子控件 (编辑框/下拉/复选框/只读多行)
         Mgr_CreateControls(hWnd);
@@ -2592,9 +3224,13 @@ static LRESULT CALLBACK Mgr_WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM l
         return 0;
     }
     case WM_COMMAND: {
-        // 背景色色块按钮: 点击即弹出系统取色对话框 (复选框的 BN_CLICKED 走默认分支, 不受影响)
+        // 背景色 / 遮罩色块按钮: 点击即弹出系统取色对话框 (复选框的 BN_CLICKED 走默认分支, 不受影响)
         if (HIWORD(wParam) == BN_CLICKED && LOWORD(wParam) == IDC_BTN_BGCOLOR) {
             Mgr_PickBgColor();
+            return 0;
+        }
+        if (HIWORD(wParam) == BN_CLICKED && LOWORD(wParam) == IDC_BTN_MASKCOLOR) {
+            Mgr_PickMaskColor();
             return 0;
         }
         break;
@@ -2633,7 +3269,11 @@ static LRESULT CALLBACK Mgr_WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM l
         DRAWITEMSTRUCT* dis = (DRAWITEMSTRUCT*)lParam;
         if (dis->CtlType == ODT_BUTTON) {
             if (dis->CtlID == IDC_BTN_BGCOLOR) {
-                DrawColorSwatch(dis->hDC, dis);
+                DrawColorSwatch(dis->hDC, dis, g_bgColorPreview);
+                return TRUE;
+            }
+            if (dis->CtlID == IDC_BTN_MASKCOLOR) {
+                DrawColorSwatch(dis->hDC, dis, g_maskColorPreview);
                 return TRUE;
             }
             DrawCheckItem(dis->hDC, dis);
@@ -2685,6 +3325,10 @@ static LRESULT CALLBACK Mgr_WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM l
         DrawActionButton(memDC, g_btnStop, L"停止服务", COLOR_STOP_A, COLOR_STOP_B, true);
         DrawGifBox(memDC);
 
+        // 配置区视口裁剪: 卡片/标签/名单超出视口的部分不绘制, 避免滚出内容叠到底部条/标题
+        HRGN hViewport = CreateRectRgn(0, 240, rc.right, g_footerRect.top);
+        SelectClipRgn(memDC, hViewport);
+
         // 配置区 8 张分组卡片
         DrawCard(memDC, g_cardServer, L"服务器 Server");
         DrawCard(memDC, g_cardRun, L"运行 RunExe");
@@ -2694,6 +3338,8 @@ static LRESULT CALLBACK Mgr_WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM l
         DrawCard(memDC, g_cardWebCtrl, L"网站与主控 Web/Control");
         DrawCard(memDC, g_cardSuspend, L"挂起保护名单 suspend_protect");
         DrawCard(memDC, g_cardKill, L"结束保护名单 kill_protect");
+        DrawCard(memDC, g_cardVideo, L"视频/镜像 Video");
+        DrawCard(memDC, g_cardBq03, L"全屏客户端 Baiqin03");
 
         // 字段标签
         DrawFieldLabel(memDC, g_cardServer, 0, 0, L"IP地址");
@@ -2721,6 +3367,21 @@ static LRESULT CALLBACK Mgr_WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM l
         DrawFieldLabelWide(memDC, g_cardWebCtrl, 1, L"监听地址");
         DrawFieldLabelWide(memDC, g_cardWebCtrl, 2, L"主服务程序");
 
+        // 视频/镜像 Video 标签
+        DrawFieldLabel(memDC, g_cardVideo, 0, 0, L"进程管理端口");
+        DrawFieldLabel(memDC, g_cardVideo, 0, 1, L"视频模式");
+        DrawFieldLabel(memDC, g_cardVideo, 1, 0, L"目标帧率");
+        DrawFieldLabel(memDC, g_cardVideo, 1, 1, L"码率kbps");
+        DrawFieldLabel(memDC, g_cardVideo, 2, 0, L"帧率下限");
+        DrawFieldLabel(memDC, g_cardVideo, 2, 1, L"帧率上限");
+        DrawFieldLabel(memDC, g_cardVideo, 3, 0, L"关键帧间隔秒");
+        DrawFieldLabel(memDC, g_cardVideo, 3, 1, L"缩放%");
+        DrawFieldLabel(memDC, g_cardVideo, 4, 1, L"遮罩颜色");
+        // 全屏客户端 Baiqin03 标签
+        DrawFieldLabel(memDC, g_cardBq03, 0, 0, L"覆盖显示器");
+        DrawFieldLabel(memDC, g_cardBq03, 0, 1, L"重绘间隔");
+        DrawFieldLabel(memDC, g_cardBq03, 1, 0, L"看门狗分钟");
+
         // 下拉框自绘本体 (combo 隐藏, 由主窗口呈现)
         {
             HWND hStop = GetDlgItem(g_hWnd, IDC_COMBO_STOPMODE);
@@ -2737,11 +3398,37 @@ static LRESULT CALLBACK Mgr_WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM l
                 RECT face = { tl.x, tl.y, tl.x + (cr.right - cr.left), tl.y + (cr.bottom - cr.top) };
                 DrawComboFace(memDC, face, IDC_COMBO_FILESORT);
             }
+            HWND hVideoMode = GetDlgItem(g_hWnd, IDC_COMBO_VIDEOMODE);
+            if (hVideoMode) {
+                RECT cr; GetWindowRect(hVideoMode, &cr);
+                POINT tl = { cr.left, cr.top }; ScreenToClient(g_hWnd, &tl);
+                RECT face = { tl.x, tl.y, tl.x + (cr.right - cr.left), tl.y + (cr.bottom - cr.top) };
+                DrawComboFace(memDC, face, IDC_COMBO_VIDEOMODE);
+            }
+            HWND hCoverMon = GetDlgItem(g_hWnd, IDC_COMBO_COVERMON);
+            if (hCoverMon) {
+                RECT cr; GetWindowRect(hCoverMon, &cr);
+                POINT tl = { cr.left, cr.top }; ScreenToClient(g_hWnd, &tl);
+                RECT face = { tl.x, tl.y, tl.x + (cr.right - cr.left), tl.y + (cr.bottom - cr.top) };
+                DrawComboFace(memDC, face, IDC_COMBO_COVERMON);
+            }
         }
 
         // 保护名单虚线圆角边框 (可编辑 EDIT 本身位于内部, 文本由 EDIT 自绘)
         DrawProtectListBox(memDC, g_cardSuspend);
         DrawProtectListBox(memDC, g_cardKill);
+
+        // 自绘垂直滑块: 内容超出视口时才显示轨道与 thumb
+        if (g_maxScroll > 0) {
+            DrawRoundSolidRect(memDC, g_scrollTrack, 6, COLOR_SCROLL_TRACK);
+            COLORREF thumbColor = g_thumbDragging ? COLOR_SCROLL_THUMB_D
+                                : (g_thumbHover ? COLOR_SCROLL_THUMB_H : COLOR_SCROLL_THUMB);
+            DrawRoundSolidRect(memDC, g_thumbRect, 6, thumbColor);
+        }
+
+        // 解除视口裁剪, 再绘制底部条
+        SelectClipRgn(memDC, NULL);
+        DeleteObject(hViewport);
 
         // 底部条: 提示 + 保存并停止
         DrawFooter(memDC);
@@ -2809,6 +3496,27 @@ static LRESULT CALLBACK Mgr_WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM l
 #endif
         return 0;
     }
+    case WM_SETCURSOR: {
+        // 非客户区 (标题栏/边框, 含最小化/关闭) 交系统默认, 保持箭头;
+        // 客户区内仅自绘按钮悬停时切手型, 其余控件回落类箭头。
+        if (LOWORD(lParam) != HTCLIENT) {
+            return DefWindowProcW(hWnd, msg, wParam, lParam);
+        }
+        POINT pt;
+        GetCursorPos(&pt);
+        ScreenToClient(hWnd, &pt);
+        UIControl* handBtns[] = {
+            &g_btnStart, &g_btnStartArrow, &g_btnStop, &g_btnStopArrow,
+            &g_btnSave, &g_btnFwClean
+        };
+        for (int i = 0; i < 6; ++i) {
+            if (PtInRect(&handBtns[i]->rect, pt)) {
+                if (g_hCursorHand) SetCursor(g_hCursorHand);
+                return TRUE;
+            }
+        }
+        return DefWindowProcW(hWnd, msg, wParam, lParam);
+    }
     case WM_MOUSEMOVE: {
         TRACKMOUSEEVENT tme = {};
         tme.cbSize = sizeof(tme);
@@ -2818,6 +3526,13 @@ static LRESULT CALLBACK Mgr_WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM l
 
         int mx = GET_X_LPARAM(lParam), my = GET_Y_LPARAM(lParam);
         bool needRedraw = false;
+        // thumb 拖动中: 按鼠标纵向位置换算滚动偏移
+        if (g_thumbDragging) {
+            Mgr_SetThumbFromY(hWnd, my - g_thumbDragOff);
+            return 0;
+        }
+        bool thumbHit = PtInRect(&g_thumbRect, POINT{ mx, my });
+        if (thumbHit != g_thumbHover) { g_thumbHover = thumbHit; needRedraw = true; }
         struct { UIControl* c; } list[6] = {
             { &g_capMin }, { &g_capClose },
             { &g_btnStart }, { &g_btnStop }, { &g_btnSave }, { &g_btnFwClean }
@@ -2840,6 +3555,7 @@ static LRESULT CALLBACK Mgr_WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM l
         g_btnStart.hover = g_btnStop.hover = g_btnStopArrow.hover = g_btnSave.hover = false;
         g_btnStartArrow.hover = false;
         g_btnFwClean.hover = false;
+        g_thumbHover = false;
         InvalidateRect(hWnd, NULL, FALSE);
         return 0;
     }
@@ -2848,7 +3564,8 @@ static LRESULT CALLBACK Mgr_WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM l
         SetFocus(hWnd);
         // 自绘下拉框: 命中即弹出菜单 (combo 本体隐藏, 交互走这里)
         {
-            const int comboIds[2] = { IDC_COMBO_STOPMODE, IDC_COMBO_FILESORT };
+            const int comboIds[4] = { IDC_COMBO_STOPMODE, IDC_COMBO_FILESORT,
+                                      IDC_COMBO_VIDEOMODE, IDC_COMBO_COVERMON };
             for (int i = 0; i < 2; ++i) {
                 HWND hC = GetDlgItem(g_hWnd, comboIds[i]);
                 if (!hC) continue;
@@ -2860,6 +3577,19 @@ static LRESULT CALLBACK Mgr_WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM l
                     return 0;
                 }
             }
+        }
+        // 自绘滑块: 命中轨道 -> 上/下翻一页; 命中 thumb -> 进入拖动
+        if (g_maxScroll > 0 && PtInRect(&g_scrollTrack, POINT{ mx, my })) {
+            if (PtInRect(&g_thumbRect, POINT{ mx, my })) {
+                g_thumbDragging = true;
+                g_thumbDragOff = my - g_thumbRect.top;
+                SetCapture(hWnd);
+            } else if (my < g_thumbRect.top) {
+                Mgr_ScrollBy(hWnd, -g_viewH);
+            } else {
+                Mgr_ScrollBy(hWnd, g_viewH);
+            }
+            return 0;
         }
         // 注意顺序: ▼ 箭头区位于按钮内部, 必须先于所属按钮判断
         struct { UIControl* c; } list[8] = {
@@ -2877,6 +3607,11 @@ static LRESULT CALLBACK Mgr_WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM l
         return 0;
     }
     case WM_LBUTTONUP: {
+        if (g_thumbDragging) {
+            g_thumbDragging = false;
+            ReleaseCapture();
+            return 0;
+        }
         int mx = GET_X_LPARAM(lParam), my = GET_Y_LPARAM(lParam);
         POINT pt = { mx, my };
         bool released = false;
@@ -2938,6 +3673,22 @@ static LRESULT CALLBACK Mgr_WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM l
             g_btnFwClean.pressed = false;
         }
         InvalidateRect(hWnd, NULL, FALSE);
+        return 0;
+    }
+    case WM_KEYDOWN: {
+        // ↑/↓ 方向键逐行滚动配置区; 输入框内的按键由 Edit 子类转发到本窗口
+        if (g_maxScroll > 0 && (wParam == VK_UP || wParam == VK_DOWN)) {
+            const int keyStep = 28;   // 单键滚动一行
+            Mgr_ScrollBy(hWnd, wParam == VK_UP ? -keyStep : keyStep);
+            return 0;
+        }
+        break;
+    }
+    case WM_MOUSEWHEEL: {
+        if (g_maxScroll <= 0) return 0;
+        int delta = GET_WHEEL_DELTA_WPARAM(wParam);
+        const int wheelStep = 3 * 28;   // 每格滚轮滚动 3 行
+        Mgr_ScrollBy(hWnd, -delta / WHEEL_DELTA * wheelStep);
         return 0;
     }
     case WM_SIZE: {
@@ -3077,6 +3828,7 @@ int WINAPI wWinMain(_In_ HINSTANCE hInstance, _In_opt_ HINSTANCE, _In_ PWSTR, _I
         // 不参与绘制, 视觉上依旧是自绘无边框窗口.
         // 固定大小模式下 WM_NCHITTEST 不返回缩放命中码, WM_GETMINMAXINFO 锁定尺寸,
         // 因此补上 THICKFRAME 不会让窗口变得可拖拽缩放或可最大化.
+        // 配置区垂直滑块为自绘(轨道/thumb 均在客户区绘制), 不依赖系统 WS_VSCROLL
         WS_POPUP | WS_THICKFRAME | WS_CAPTION | WS_CLIPCHILDREN,
         winX, winY, winW, winH,
         NULL, NULL, hInstance, NULL);
@@ -3091,7 +3843,14 @@ int WINAPI wWinMain(_In_ HINSTANCE hInstance, _In_opt_ HINSTANCE, _In_ PWSTR, _I
 
     MSG msg;
     while (GetMessageW(&msg, NULL, 0, 0)) {
-        if (!IsDialogMessageW(hWnd, &msg)) {
+        // ↑/↓ 优先用于配置区滚动, 不交给 IsDialogMessage 的控件焦点导航,
+        // 否则方向键会被对话框 Tab 导航截获, 窗口 WM_KEYDOWN 收不到滚动键。
+        bool arrowKey = (msg.message == WM_KEYDOWN &&
+                         (msg.wParam == VK_UP || msg.wParam == VK_DOWN));
+        if (arrowKey) {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        } else if (!IsDialogMessageW(hWnd, &msg)) {
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }

@@ -4,8 +4,8 @@
 #include <windows.h>
 
 VS_VERSION_INFO VERSIONINFO
- FILEVERSION    2,42,0,0
- PRODUCTVERSION 2,42,0,0
+ FILEVERSION    2,43,0,0
+ PRODUCTVERSION 2,43,0,0
  FILEFLAGSMASK  0x3fL
  FILEFLAGS      0x0L
  FILEOS         0x40004L
@@ -18,12 +18,12 @@ BEGIN
         BEGIN
             VALUE "CompanyName",      "柏钦软件工作室"
             VALUE "FileDescription",  "柏钦防火墙前置启动器"
-            VALUE "FileVersion",      "2.42.0.0"
+            VALUE "FileVersion",      "2.43.0.0"
             VALUE "InternalName",     "Baiqin01"
             VALUE "LegalCopyright",   "Copyright (C) 2026 柏钦软件工作室"
             VALUE "OriginalFilename", "Baiqin01.exe"
             VALUE "ProductName",      "柏钦防火墙前置启动器"
-            VALUE "ProductVersion",   "2.42.0.0"
+            VALUE "ProductVersion",   "2.43.0.0"
             VALUE "Comments",         "检测并关闭防火墙后拉起同目录 LANRemoteControlWebService.exe | Licensed under the Apache License, Version 2.0"
         END
     END
@@ -38,7 +38,7 @@ END
 BEGIN
     "<?xml version=""1.0"" encoding=""UTF-8"" standalone=""yes""?>"
     "<assembly xmlns=""urn:schemas-microsoft-com:asm.v1"" manifestVersion=""1.0"">"
-    "<assemblyIdentity version=""2.42.0.0"" processorArchitecture=""*"" name=""Baiqin01"" type=""win32""/>"
+    "<assemblyIdentity version=""2.43.0.0"" processorArchitecture=""*"" name=""Baiqin01"" type=""win32""/>"
     "<trustInfo xmlns=""urn:schemas-microsoft-com:asm.v3"">"
     "<security>"
     "<requestedPrivileges>"

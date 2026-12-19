@@ -1,19 +1,23 @@
-﻿// Baiqin01.cpp — 防火墙自检前置启动器（纯后台、无窗口、不联网、不驻留）
-// 新链路：先自检规则是否齐全，再按三态分流：
-//   情况1 防火墙开启 + 缺规则：原始状态落盘 %temp%\BaiqinTemp.ini → 关闭防火墙
-//          → 逐个补出入站规则 → 延迟 1.42 秒 → 按 ini 逐 profile 还原状态
-//          → 直删 ini（跳过回收站）→ 拉起宿主 → 自身退出
-//   情况2 防火墙原本关闭 + 缺规则：跳过记录/还原 → 幂等兜底关闭 → 补规则
-//          → 延迟 1.42 秒 → 保持原关闭状态 → 拉起宿主 → 自身退出
-//   情况3 规则已齐全（防火墙开关任意）：不写 ini、不关/不开防火墙、不加规则
-//          → 保留原状态 → 拉起宿主 → 自身退出
+﻿// Baiqin01.cpp — 防火墙规则自检前置启动器（纯后台、无窗口、不联网、不驻留）
+// 链路：自检名单内 exe 出入站规则是否齐全（以注册表持久化键为权威口径）
+//   ├─ 缺规则 → 三层通道逐个补入站+出站放行规则：COM → netsh → 注册表兜底
+//   │           每条写入后按注册表口径回读校验，结果追加到 %TEMP%\Baiqin01_fw.log
+//   ├─ 规则齐全 → 不补规则、不改动防火墙开关 → 直接拉起宿主 → 自身退出
+// 收尾：拉起宿主前先检测宿主是否已在运行；已运行则跳过重复启动，直接退出。
+// 说明：全程不读取/关闭/开启/还原防火墙开关，不生成任何 ini 缓存文件。
+// 口径说明：第三方安全软件可能代理防火墙 COM 通道，Item 按名返回影子缓存条目，
+//          其名称/路径/方向均可被回填，故 COM 集合不作为"规则已存在"的判定依据；
+//          存在性与落盘校验一律以注册表持久化键 FirewallRules 为准。
 
 #include <windows.h>
 #include <netfw.h>
 #include <oleauto.h>
+#include <tlhelp32.h>
+#include <stdarg.h>
 
 #pragma comment(lib, "ole32.lib")
 #pragma comment(lib, "oleaut32.lib")
+#pragma comment(lib, "advapi32.lib")
 // 显式指定窗口子系统与 wWinMain 入口：工程即使保持默认控制台设置，
 // 也能正确链接（修复 LNK2001 无法解析 main），且不产生任何控制台窗口
 #pragma comment(linker, "/SUBSYSTEM:WINDOWS")
@@ -48,31 +52,14 @@ static const int g_ProductExeCount =
 static const WCHAR g_FwRulePrefixIn[]  = L"Baiqin01_FW_In_";
 static const WCHAR g_FwRulePrefixOut[] = L"Baiqin01_FW_Out_";
 
-// 临时状态文件（仅情况1 生成）：%temp%\BaiqinTemp.ini
-static const WCHAR g_TempIniName[] = L"BaiqinTemp.ini";
-static const WCHAR g_IniSection[]  = L"Firewall";
-static const WCHAR g_IniDomain[]   = L"Domain";
-static const WCHAR g_IniPrivate[]  = L"Private";
-static const WCHAR g_IniPublic[]   = L"Public";
-static const WCHAR g_IniOverall[]  = L"Overall";
-static const WCHAR g_IniTime[]     = L"Time";
-
 // 补规则后的等待时长：1.42 秒
 static const DWORD g_DelayMs = 1420;
 
-// 三配置文件枚举与 ini 键名一一对应
-static const NET_FW_PROFILE_TYPE2 g_Profiles[3] =
-{
-    NET_FW_PROFILE2_DOMAIN,
-    NET_FW_PROFILE2_PRIVATE,
-    NET_FW_PROFILE2_PUBLIC
-};
-static const WCHAR* g_ProfileKeys[3] =
-{
-    g_IniDomain,
-    g_IniPrivate,
-    g_IniPublic
-};
+// 防火墙规则注册表持久化键（存在性判定与落盘校验的权威口径）
+static const WCHAR g_FwRegKey[] =
+    L"SYSTEM\\CurrentControlSet\\Services\\SharedAccess\\Parameters\\FirewallPolicy\\FirewallRules";
+// 运行日志文件名（位于 %TEMP%，仅记录自检/补规则/安全软件检测结果，不影响主流程）
+static const WCHAR g_LogFileName[] = L"Baiqin01_fw.log";
 
 // 取自身所在目录（保留末尾反斜杠），失败返回 FALSE
 static BOOL GetOwnDir(WCHAR szDir[MAX_PATH])
@@ -93,38 +80,108 @@ static BOOL GetOwnDir(WCHAR szDir[MAX_PATH])
     return TRUE;
 }
 
-// 拼出临时 ini 完整路径（%temp%\BaiqinTemp.ini），失败返回 FALSE
-static BOOL GetTempIniPath(WCHAR szPath[MAX_PATH])
+// ---- 运行日志：追加写入 %TEMP%\Baiqin01_fw.log，任何失败静默忽略 ----
+static void FwLog(const WCHAR* szFmt, ...)
 {
+    WCHAR szPath[MAX_PATH];
     DWORD n = GetTempPathW(MAX_PATH, szPath);
     if (n == 0 || n >= MAX_PATH)
-        return FALSE;
-    wsprintfW(&szPath[n], L"%s", g_TempIniName);
-    return TRUE;
+        return;
+    if (lstrlenW(szPath) + lstrlenW(g_LogFileName) >= MAX_PATH)
+        return;
+    lstrcatW(szPath, g_LogFileName);
+
+    WCHAR szMsg[1024];
+    va_list args;
+    va_start(args, szFmt);
+    wvsprintfW(szMsg, szFmt, args);
+    va_end(args);
+
+    SYSTEMTIME st;
+    GetLocalTime(&st);
+    WCHAR szLine[1280];
+    wsprintfW(szLine, L"[%04d-%02d-%02d %02d:%02d:%02d] %s\r\n",
+              st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond, szMsg);
+
+    HANDLE hFile = CreateFileW(szPath, FILE_APPEND_DATA, FILE_SHARE_READ, NULL,
+                               OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (hFile == INVALID_HANDLE_VALUE)
+        return;
+    SetFilePointer(hFile, 0, NULL, FILE_END);
+    DWORD dwWritten = 0;
+    WriteFile(hFile, szLine, (DWORD)(lstrlenW(szLine) * sizeof(WCHAR)), &dwWritten, NULL);
+    CloseHandle(hFile);
 }
 
-// 关闭防火墙（前向声明, RunFirewallWork 内调用）
-static void DisableFirewall(void);
-
-// 按规则名查询规则是否已存在（存在返回 TRUE; 查询失败按不存在处理, 允许重试添加）
-static BOOL FwRuleExists(INetFwRules* pRules, const WCHAR* szName)
+// 检测宿主进程是否已在运行（按映像名大小写不敏感匹配）。
+// 快照失败按"未运行"处理返回 FALSE（照常拉起，避免漏启动）。
+static BOOL IsHostRunning(void)
 {
-    BSTR bstrName = SysAllocString(szName);
-    if (bstrName == NULL)
+    HANDLE hSnap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (hSnap == INVALID_HANDLE_VALUE)
         return FALSE;
 
-    BOOL fExists = FALSE;
-    INetFwRule* pRule = NULL;
-    if (SUCCEEDED(pRules->Item(bstrName, &pRule)) && pRule != NULL)
+    BOOL fFound = FALSE;
+    PROCESSENTRY32W pe;
+    ZeroMemory(&pe, sizeof(pe));
+    pe.dwSize = sizeof(pe);
+
+    if (Process32FirstW(hSnap, &pe))
     {
-        fExists = TRUE;
-        pRule->Release();
+        do
+        {
+            if (_wcsicmp(pe.szExeFile, g_ServiceExeName) == 0)
+            {
+                fFound = TRUE;
+                break;
+            }
+        } while (Process32NextW(hSnap, &pe));
     }
-    SysFreeString(bstrName);
-    return fExists;
+
+    CloseHandle(hSnap);
+    return fFound;
 }
 
-// 添加一条放行规则（全部 Profile、TCP+UDP、Enabled）。任一设置失败返回 FALSE, 静默不弹窗。
+// 注册表口径：在持久化键值数据中精确匹配 Name=<规则名>| 段（权威存在性判定）
+static BOOL RegRuleExists(const WCHAR* szName)
+{
+    HKEY hKey;
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, g_FwRegKey, 0, KEY_READ, &hKey) != ERROR_SUCCESS)
+        return FALSE;
+
+    BOOL fFound = FALSE;
+    WCHAR szField[260];
+    wsprintfW(szField, L"Name=%s|", szName);
+
+    DWORD dwIndex = 0;
+    BYTE buf[16384];
+    DWORD dwDataLen;
+    WCHAR szValueName[256];
+    DWORD dwNameLen;
+
+    while (!fFound)
+    {
+        dwNameLen = _countof(szValueName);
+        dwDataLen = sizeof(buf);
+        LONG rc = RegEnumValueW(hKey, dwIndex, szValueName, &dwNameLen, NULL,
+                                NULL, buf, &dwDataLen);
+        if (rc != ERROR_SUCCESS)
+            break;
+        if (dwDataLen > 0 && dwDataLen < sizeof(buf))
+        {
+            buf[dwDataLen / sizeof(WCHAR)] = L'\0';
+            if (wcsstr((const WCHAR*)buf, szField) != NULL)
+                fFound = TRUE;
+        }
+        ++dwIndex;
+    }
+
+    RegCloseKey(hKey);
+    return fFound;
+}
+
+// 通道 1：COM 添加一条放行规则（全部 Profile、ANY 协议、Enabled）。
+// 任一设置失败返回 FALSE, 静默不弹窗。
 static BOOL FwAddRule(INetFwRules* pRules, const WCHAR* szName,
                       const WCHAR* szAppPath, NET_FW_RULE_DIRECTION dir)
 {
@@ -158,26 +215,223 @@ static BOOL FwAddRule(INetFwRules* pRules, const WCHAR* szName,
     return fOk;
 }
 
-// 读取三 profile 防火墙开关：states[i] 为各 profile 状态; *fOn 为任一开启即 TRUE
-static void ReadFirewallStates(INetFwPolicy2* pPolicy, BOOL states[3], BOOL* fOn)
+// 执行 netsh 命令（隐藏窗口，等待退出码；退出码 0 视为成功）
+static BOOL RunNetsh(const WCHAR* szCmdLine)
 {
-    *fOn = FALSE;
-    for (int i = 0; i < 3; ++i)
-    {
-        states[i] = FALSE;
-        VARIANT_BOOL vbEnabled = VARIANT_FALSE;
-        if (SUCCEEDED(pPolicy->get_FirewallEnabled(g_Profiles[i], &vbEnabled)))
-        {
-            states[i] = (vbEnabled == VARIANT_TRUE);
-            if (states[i])
-                *fOn = TRUE;
-        }
-    }
+    STARTUPINFOW si;
+    PROCESS_INFORMATION pi;
+    ZeroMemory(&si, sizeof(si));
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESHOWWINDOW;
+    si.wShowWindow = SW_HIDE;
+    ZeroMemory(&pi, sizeof(pi));
+
+    WCHAR szCmd[2048];
+    lstrcpynW(szCmd, szCmdLine, _countof(szCmd));
+
+    if (!CreateProcessW(L"netsh.exe", szCmd, NULL, NULL, FALSE,
+                        CREATE_NO_WINDOW, NULL, NULL, &si, &pi))
+        return FALSE;
+
+    WaitForSingleObject(pi.hProcess, 10000);
+    DWORD dwCode = 0;
+    GetExitCodeProcess(pi.hProcess, &dwCode);
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    return dwCode == 0;
 }
 
-// 自检：遍历名单，目录中存在的 exe 入站+出站规则是否齐全；任一缺失返回 TRUE
+// 通道 2：netsh 兜底添加放行规则
+static BOOL NetshAddRule(const WCHAR* szName, const WCHAR* szAppPath, BOOL fIn)
+{
+    WCHAR szCmd[2048];
+    wsprintfW(szCmd,
+        L"netsh.exe advfirewall firewall add rule name=\"%s\" dir=%s action=allow "
+        L"program=\"%s\" enable=yes profile=any protocol=any",
+        szName, fIn ? L"in" : L"out", szAppPath);
+    return RunNetsh(szCmd);
+}
+
+// 通道 3：注册表兜底直写持久化键（需防火墙服务重载或重启后生效，仅作兜底）
+static BOOL RegWriteRule(const WCHAR* szName, const WCHAR* szAppPath,
+                         NET_FW_RULE_DIRECTION dir)
+{
+    HKEY hKey;
+    if (RegCreateKeyExW(HKEY_LOCAL_MACHINE, g_FwRegKey, 0, NULL, 0,
+                        KEY_SET_VALUE, NULL, &hKey, NULL) != ERROR_SUCCESS)
+        return FALSE;
+
+    GUID guid;
+    if (CoCreateGuid(&guid) != S_OK)
+    {
+        RegCloseKey(hKey);
+        return FALSE;
+    }
+    WCHAR szGuid[64];
+    StringFromGUID2(guid, szGuid, _countof(szGuid));
+
+    WCHAR szData[2048];
+    wsprintfW(szData,
+        L"v2.30|Action=Allow|Active=TRUE|Dir=%s|Protocol=255|"
+        L"Profile=Domain|Profile=Private|Profile=Public|App=%s|Name=%s|",
+        dir == NET_FW_RULE_DIR_IN ? L"In" : L"Out", szAppPath, szName);
+
+    LSTATUS rc = RegSetValueExW(hKey, szGuid, 0, REG_SZ,
+        (const BYTE*)szData,
+        (DWORD)((lstrlenW(szData) + 1) * sizeof(WCHAR)));
+    RegCloseKey(hKey);
+    return rc == ERROR_SUCCESS;
+}
+
+// 三层通道补一条规则，回读以注册表口径为准。
+// 返回通道：0=COM 落盘  1=netsh 落盘  2=注册表兜底落盘  -1=全部未落盘
+static int AddRuleMultiChannel(INetFwRules* pRules, const WCHAR* szName,
+                               const WCHAR* szAppPath, NET_FW_RULE_DIRECTION dir)
+{
+    BOOL fIn = (dir == NET_FW_RULE_DIR_IN);
+
+    // 通道 1：COM
+    if (FwAddRule(pRules, szName, szAppPath, dir))
+    {
+        if (RegRuleExists(szName))
+        {
+            FwLog(L"[OK-COM] %s", szName);
+            return 0;
+        }
+        FwLog(L"[COM 写入后注册表未命中] %s, 转 netsh 兜底", szName);
+    }
+    else
+    {
+        FwLog(L"[COM 失败] %s, 转 netsh 兜底", szName);
+    }
+
+    // 通道 2：netsh
+    if (NetshAddRule(szName, szAppPath, fIn))
+    {
+        if (RegRuleExists(szName))
+        {
+            FwLog(L"[OK-NETSH] %s", szName);
+            return 1;
+        }
+        FwLog(L"[netsh 写入后注册表未命中] %s, 转注册表兜底", szName);
+    }
+    else
+    {
+        FwLog(L"[netsh 失败] %s, 转注册表兜底", szName);
+    }
+
+    // 通道 3：注册表兜底
+    if (RegWriteRule(szName, szAppPath, dir))
+    {
+        FwLog(L"[OK-REG] %s (需防火墙重载/重启后生效)", szName);
+        return 2;
+    }
+
+    FwLog(L"[REG 失败] %s 全部通道未落盘", szName);
+    return -1;
+}
+
+// 检测本机 360 类安全软件（进程/服务/安装目录/内核驱动键），结果写入日志
+static void DetectSecuritySoftware(void)
+{
+    BOOL fHit = FALSE;
+
+    static const WCHAR* szProcNames[] =
+    {
+        L"360Safe.exe", L"360sd.exe", L"360tray.exe", L"ZhuDongFangYu.exe",
+        L"360se.exe", L"360huabao.exe", L"sesvc.exe", L"SeAppService.exe"
+    };
+    HANDLE hSnap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (hSnap != INVALID_HANDLE_VALUE)
+    {
+        PROCESSENTRY32W pe;
+        ZeroMemory(&pe, sizeof(pe));
+        pe.dwSize = sizeof(pe);
+        if (Process32FirstW(hSnap, &pe))
+        {
+            do
+            {
+                for (int i = 0; i < _countof(szProcNames); ++i)
+                {
+                    if (_wcsicmp(pe.szExeFile, szProcNames[i]) == 0)
+                    {
+                        FwLog(L"[安全软件] 检测到进程: %s", pe.szExeFile);
+                        fHit = TRUE;
+                    }
+                }
+            } while (Process32NextW(hSnap, &pe));
+        }
+        CloseHandle(hSnap);
+    }
+
+    static const WCHAR* szSvcNames[] =
+    {
+        L"ZhuDongFangYu", L"Q360AMPPL", L"360sd", L"QHActiveDefense"
+    };
+    SC_HANDLE hScm = OpenSCManagerW(NULL, NULL, SC_MANAGER_ENUMERATE_SERVICE);
+    if (hScm != NULL)
+    {
+        for (int i = 0; i < _countof(szSvcNames); ++i)
+        {
+            SC_HANDLE hSvc = OpenServiceW(hScm, szSvcNames[i], SERVICE_QUERY_STATUS);
+            if (hSvc != NULL)
+            {
+                FwLog(L"[安全软件] 检测到服务: %s", szSvcNames[i]);
+                fHit = TRUE;
+                CloseServiceHandle(hSvc);
+            }
+        }
+        CloseServiceHandle(hScm);
+    }
+
+    static const WCHAR* szDirs[] =
+    {
+        L"C:\\Program Files (x86)\\360",
+        L"C:\\Program Files\\360"
+    };
+    for (int i = 0; i < _countof(szDirs); ++i)
+    {
+        if (GetFileAttributesW(szDirs[i]) != INVALID_FILE_ATTRIBUTES)
+        {
+            FwLog(L"[安全软件] 检测到安装目录: %s", szDirs[i]);
+            fHit = TRUE;
+        }
+    }
+
+    HKEY hKey;
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE,
+                      L"SYSTEM\\CurrentControlSet\\Services",
+                      0, KEY_READ, &hKey) == ERROR_SUCCESS)
+    {
+        DWORD dwIndex = 0;
+        WCHAR szSub[256];
+        DWORD dwLen;
+        while (TRUE)
+        {
+            dwLen = _countof(szSub);
+            if (RegEnumKeyExW(hKey, dwIndex, szSub, &dwLen, NULL, NULL, NULL, NULL)
+                != ERROR_SUCCESS)
+                break;
+            if (_wcsnicmp(szSub, L"360", 3) == 0)
+            {
+                FwLog(L"[安全软件] 检测到内核驱动: %s", szSub);
+                fHit = TRUE;
+            }
+            ++dwIndex;
+        }
+        RegCloseKey(hKey);
+    }
+
+    if (fHit)
+        FwLog(L"[安全软件] 本机存在第三方安全软件管控, 规则可能被拦截或未落盘");
+    else
+        FwLog(L"[安全软件] 未检测到 360 类安全软件");
+}
+
+// 自检：遍历名单，目录中存在的 exe 入站+出站规则是否齐全（注册表口径）；任一缺失返回 TRUE
 static BOOL SelfCheckNeedFix(INetFwRules* pRules, const WCHAR* szDir)
 {
+    UNREFERENCED_PARAMETER(pRules);
     BOOL fNeedFix = FALSE;
     WCHAR szAppPath[MAX_PATH];
     WCHAR szRuleName[MAX_PATH];
@@ -189,14 +443,14 @@ static BOOL SelfCheckNeedFix(INetFwRules* pRules, const WCHAR* szDir)
             continue;   // exe 不在本目录 → 跳过, 不计入缺规则
 
         wsprintfW(szRuleName, L"%s%s", g_FwRulePrefixIn, g_ProductExeList[i]);
-        if (!FwRuleExists(pRules, szRuleName))
+        if (!RegRuleExists(szRuleName))
         {
             fNeedFix = TRUE;
             continue;
         }
 
         wsprintfW(szRuleName, L"%s%s", g_FwRulePrefixOut, g_ProductExeList[i]);
-        if (!FwRuleExists(pRules, szRuleName))
+        if (!RegRuleExists(szRuleName))
             fNeedFix = TRUE;
     }
     return fNeedFix;
@@ -207,6 +461,7 @@ static void AddMissingRules(INetFwRules* pRules, const WCHAR* szDir)
 {
     WCHAR szAppPath[MAX_PATH];
     WCHAR szRuleName[MAX_PATH];
+    int nCom = 0, nNetsh = 0, nReg = 0, nFail = 0;
 
     for (int i = 0; i < g_ProductExeCount; ++i)
     {
@@ -215,52 +470,35 @@ static void AddMissingRules(INetFwRules* pRules, const WCHAR* szDir)
             continue;
 
         wsprintfW(szRuleName, L"%s%s", g_FwRulePrefixIn, g_ProductExeList[i]);
-        if (!FwRuleExists(pRules, szRuleName))
-            FwAddRule(pRules, szRuleName, szAppPath, NET_FW_RULE_DIR_IN);
+        if (!RegRuleExists(szRuleName))
+        {
+            int ch = AddRuleMultiChannel(pRules, szRuleName, szAppPath, NET_FW_RULE_DIR_IN);
+            if (ch == 0) ++nCom; else if (ch == 1) ++nNetsh;
+            else if (ch == 2) ++nReg; else ++nFail;
+        }
 
         wsprintfW(szRuleName, L"%s%s", g_FwRulePrefixOut, g_ProductExeList[i]);
-        if (!FwRuleExists(pRules, szRuleName))
-            FwAddRule(pRules, szRuleName, szAppPath, NET_FW_RULE_DIR_OUT);
-    }
-}
-
-// 把三 profile 原始状态写入临时 ini（先清掉上一轮残留再写）；写入失败静默, 不阻断后续
-static void SaveFirewallState(const WCHAR* szIniPath, const BOOL states[3], BOOL fOn)
-{
-    DeleteFileW(szIniPath);   // 清除可能残留的旧文件, 避免读到上一轮脏状态
-
-    WCHAR szVal[8];
-    for (int i = 0; i < 3; ++i)
-    {
-        wsprintfW(szVal, L"%d", states[i] ? 1 : 0);
-        WritePrivateProfileStringW(g_IniSection, g_ProfileKeys[i], szVal, szIniPath);
+        if (!RegRuleExists(szRuleName))
+        {
+            int ch = AddRuleMultiChannel(pRules, szRuleName, szAppPath, NET_FW_RULE_DIR_OUT);
+            if (ch == 0) ++nCom; else if (ch == 1) ++nNetsh;
+            else if (ch == 2) ++nReg; else ++nFail;
+        }
     }
 
-    wsprintfW(szVal, L"%d", fOn ? 1 : 0);
-    WritePrivateProfileStringW(g_IniSection, g_IniOverall, szVal, szIniPath);
-
-    SYSTEMTIME stLocal;
-    GetLocalTime(&stLocal);
-    WCHAR szTime[16];
-    wsprintfW(szTime, L"%02d:%02d:%02d", stLocal.wHour, stLocal.wMinute, stLocal.wSecond);
-    WritePrivateProfileStringW(g_IniSection, g_IniTime, szTime, szIniPath);
+    FwLog(L"[汇总] COM 落盘 %d, netsh 兜底落盘 %d, 注册表兜底落盘 %d, 未落盘 %d",
+          nCom, nNetsh, nReg, nFail);
 }
 
-// 按 ini 逐 profile 还原防火墙状态；缺键/非法值按关闭处理（保守, 不意外打开防火墙）
-static void RestoreFirewallState(INetFwPolicy2* pPolicy, const WCHAR* szIniPath)
-{
-    for (int i = 0; i < 3; ++i)
-    {
-        int nVal = GetPrivateProfileIntW(g_IniSection, g_ProfileKeys[i], 0, szIniPath);
-        VARIANT_BOOL vb = (nVal == 1) ? VARIANT_TRUE : VARIANT_FALSE;
-        pPolicy->put_FirewallEnabled(g_Profiles[i], vb);
-    }
-}
-
-// 防火墙工作段：一次 COM 会话内完成自检与三态分流。
-// COM / Policy2 创建失败 → 视为自检不可用：不碰防火墙、不加规则, 直接返回由主流程拉起宿主。
+// 规则自检与补规则段：一次 COM 会话内完成。
+// 不读取/不改动防火墙开关；COM / Policy2 创建失败 → 仅跳过 COM 通道,
+// netsh / 注册表兜底与后续拉起宿主照常进行（不阻塞启动）。
 static void RunFirewallWork(const WCHAR* szDir)
 {
+    FwLog(L"==== Baiqin01 防火墙自检开始 ====");
+    FwLog(L"程序目录: %s", szDir);
+    DetectSecuritySoftware();
+
     HRESULT hr = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
     BOOL fComInit = SUCCEEDED(hr) ? TRUE : FALSE;
 
@@ -269,94 +507,38 @@ static void RunFirewallWork(const WCHAR* szDir)
                           IID_INetFwPolicy2, (void**)&pPolicy);
     if (FAILED(hr) || pPolicy == NULL)
     {
+        FwLog(L"[COM] 防火墙策略对象创建失败, COM 通道跳过");
         if (fComInit)
             CoUninitialize();
         return;
     }
 
-    // 读取三 profile 原始状态
-    BOOL states[3];
-    BOOL fFirewallOn = FALSE;
-    ReadFirewallStates(pPolicy, states, &fFirewallOn);
-
-    // 取规则集并自检是否存在缺规则
     INetFwRules* pRules = NULL;
-    BOOL fNeedFix = FALSE;
     if (SUCCEEDED(pPolicy->get_Rules(&pRules)) && pRules != NULL)
-        fNeedFix = SelfCheckNeedFix(pRules, szDir);
-
-    // 清理上一轮异常中断残留的临时 ini（情况1 随后会重新生成；情况2/3 不留脏文件）
-    WCHAR szIniPath[MAX_PATH];
-    BOOL fIniAvail = GetTempIniPath(szIniPath);
-    if (fIniAvail)
-        DeleteFileW(szIniPath);
-
-    if (fNeedFix && pRules != NULL)
     {
-        if (fFirewallOn)
+        if (SelfCheckNeedFix(pRules, szDir))
         {
-            // ---- 情况1：防火墙开启 + 缺规则 ----
-            if (fIniAvail)
-            {
-                SaveFirewallState(szIniPath, states, fFirewallOn);   // [1] 落盘原始状态
-                DisableFirewall();                                  // [2] 关闭防火墙
-                AddMissingRules(pRules, szDir);                     // [3] 逐个补规则
-                Sleep(g_DelayMs);                                   // [4] 延迟 1.42 秒
-                RestoreFirewallState(pPolicy, szIniPath);          // [5] 按 ini 还原状态
-                DeleteFileW(szIniPath);                             // [6] 直删 ini, 不进回收站
-            }
-            else
-            {
-                // ini 路径不可用：保守关闭后补规则, 不做还原（保持关闭）
-                DisableFirewall();
-                AddMissingRules(pRules, szDir);
-                Sleep(g_DelayMs);
-            }
+            AddMissingRules(pRules, szDir);   // 三层通道补缺失的入站/出站规则
+            Sleep(g_DelayMs);                 // 延迟 1.42 秒, 等待规则生效
         }
         else
         {
-            // ---- 情况2：防火墙原本关闭 + 缺规则 ----
-            DisableFirewall();          // 幂等兜底确保关闭（本已关闭, 不改变原状态）
-            AddMissingRules(pRules, szDir);
-            Sleep(g_DelayMs);           // 延迟 1.42 秒; 之后保持原关闭, 不写/不删 ini
+            FwLog(L"规则已齐全, 跳过补规则");
         }
-    }
-    // ---- 情况3：规则已齐全（fNeedFix = FALSE）：不碰防火墙, 直接落到收尾 ----
-
-    if (pRules != NULL)
-    {
+        // 规则齐全：不补规则、不改动任何防火墙开关
         pRules->Release();
         pRules = NULL;
     }
+    else
+    {
+        FwLog(L"[COM] 获取规则集合失败, COM 通道跳过");
+    }
+
     pPolicy->Release();
     pPolicy = NULL;
 
     if (fComInit)
         CoUninitialize();
-}
-
-// 关闭防火墙（方式一，简单幂等）：netsh advfirewall set allprofiles state off
-// 等待 netsh 结束（超时 15 秒）。失败静默继续，不影响后续流程。
-static void DisableFirewall(void)
-{
-    WCHAR szCmd[128];
-    wsprintfW(szCmd, L"netsh advfirewall set allprofiles state off");
-
-    STARTUPINFOW si;
-    PROCESS_INFORMATION pi;
-    ZeroMemory(&si, sizeof(si));
-    si.cb = sizeof(si);
-    ZeroMemory(&pi, sizeof(pi));
-
-    // CREATE_NO_WINDOW：不闪现控制台窗口
-    if (!CreateProcessW(NULL, szCmd, NULL, NULL, FALSE,
-                        CREATE_NO_WINDOW, NULL, NULL, &si, &pi))
-        return;
-
-    WaitForSingleObject(pi.hProcess, 15000);
-
-    CloseHandle(pi.hThread);
-    CloseHandle(pi.hProcess);
 }
 
 // SAL 批注与 winbase.h 中 wWinMain 原型保持一致，消除 C28251 批注不一致警告
@@ -379,12 +561,22 @@ int APIENTRY wWinMain(_In_ HINSTANCE hInstance,
     wsprintfW(szExePath, L"%s%s", szDir, g_ServiceExeName);
 
     if (GetFileAttributesW(szExePath) == INVALID_FILE_ATTRIBUTES)
+    {
+        FwLog(L"[启动] 宿主 %s 不存在, 退出", g_ServiceExeName);
         return 0;
+    }
 
-    // Step 2：防火墙自检与三态分流（一次 COM 会话内完成）
+    // Step 2：规则自检；缺规则则三层通道补出入站规则并等待 1.42 秒（不改动防火墙开关）
     RunFirewallWork(szDir);
 
-    // Step 3：拉起主控服务（工作目录设为自身目录，保证能找到同目录资源）
+    // Step 3：宿主已在运行 → 跳过重复启动，直接退出（不重复拉起实例）
+    if (IsHostRunning())
+    {
+        FwLog(L"[启动] 宿主已在运行, 跳过重复启动");
+        return 0;
+    }
+
+    // Step 4：拉起主控服务（工作目录设为自身目录，保证能找到同目录资源）
     WCHAR szCmdLine[MAX_PATH];
     wsprintfW(szCmdLine, L"\"%s\"", szExePath);
 
@@ -398,12 +590,16 @@ int APIENTRY wWinMain(_In_ HINSTANCE hInstance,
 
     if (!CreateProcessW(szExePath, szCmdLine, NULL, NULL, FALSE,
                         0, NULL, szDir, &si, &pi))
+    {
+        FwLog(L"[启动] 拉起宿主失败: %s", szExePath);
         return 0;
+    }
 
+    FwLog(L"[启动] 宿主已拉起: %s", szExePath);
     CloseHandle(pi.hThread);
     CloseHandle(pi.hProcess);
 
-    // Step 4：短暂等待子进程完成初始化后自身退出（不计入 1.42 秒延迟）
+    // Step 5：短暂等待子进程完成初始化后自身退出（不计入 1.42 秒延迟）
     Sleep(200);
     return 0;
 }
