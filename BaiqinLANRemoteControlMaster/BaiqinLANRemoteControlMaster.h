@@ -19,8 +19,8 @@
 
 // ---- 版本号 (主,次,修订,构建) — 全解决方案统一版本号, 升级时改这 4 个数字 ----
 #define BAIQIN_MASTER_VERSION_MAJOR        2
-#define BAIQIN_MASTER_VERSION_MINOR        43
-#define BAIQIN_MASTER_VERSION_REV          0
+#define BAIQIN_MASTER_VERSION_MINOR        4
+#define BAIQIN_MASTER_VERSION_REV          4
 #define BAIQIN_MASTER_VERSION_BUILD        0
 
 // ---- "保存并停止"按钮行为 ----

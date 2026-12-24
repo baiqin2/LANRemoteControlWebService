@@ -100,6 +100,7 @@ struct ServerConfig {
     //【重构】搜索配置字段统一从 baiqin_config.ini 读取
     int  search_max_depth;       // 搜索最大递归深度, 默认10
     int  search_max_results;     // 搜索最大返回条目数, 默认500
+    int  crypt_max_concurrent;   // 同时在跑的加解密文件数, 默认3, 范围1~16
 };
 
 // 获取 exe 所在目录
@@ -175,6 +176,8 @@ static void EnsureConfigKeys() {
             WritePrivateProfileStringW(L"search", L"max_results", L"500", g_iniPathW);
         if (GetPrivateProfileIntW(L"ui", L"color_interval_ms", -1, g_iniPathW) == -1)
             WritePrivateProfileStringW(L"ui", L"color_interval_ms", L"500", g_iniPathW);
+        if (GetPrivateProfileIntW(L"crypt", L"max_concurrent", -1, g_iniPathW) == -1)
+            WritePrivateProfileStringW(L"crypt", L"max_concurrent", L"3", g_iniPathW);
     } else {
         if (GetPrivateProfileIntA("baiqin", "FileSharePort", -1, g_iniPathA) == -1)
             WritePrivateProfileStringA("baiqin", "FileSharePort", "7283", g_iniPathA);
@@ -190,6 +193,8 @@ static void EnsureConfigKeys() {
             WritePrivateProfileStringA("search", "max_results", "500", g_iniPathA);
         if (GetPrivateProfileIntA("ui", "color_interval_ms", -1, g_iniPathA) == -1)
             WritePrivateProfileStringA("ui", "color_interval_ms", "500", g_iniPathA);
+        if (GetPrivateProfileIntA("crypt", "max_concurrent", -1, g_iniPathA) == -1)
+            WritePrivateProfileStringA("crypt", "max_concurrent", "3", g_iniPathA);
     }
 }
 
@@ -208,6 +213,7 @@ static void LoadConfig(ServerConfig& cfg) {
     cfg.file_sort = 0;
     cfg.search_max_depth = 10;
     cfg.search_max_results = 500;
+    cfg.crypt_max_concurrent = 3;
     cfg.temp_upload_dir[0] = '\0';
 
     // 定位 baiqin_config.ini
@@ -237,6 +243,7 @@ static void LoadConfig(ServerConfig& cfg) {
             else                                      cfg.file_sort = 0;
         }
         cfg.search_max_results = GetPrivateProfileIntW(L"search", L"max_results", 500, g_iniPathW);
+        cfg.crypt_max_concurrent = GetPrivateProfileIntW(L"crypt", L"max_concurrent", 3, g_iniPathW);
         GetIniStrW2A(L"baiqin", L"IP", L"0.0.0.0", cfg.ip, 64, g_iniPathW);
         GetIniStrW2A(L"upload", L"temp_upload_dir", L"", cfg.temp_upload_dir, 260, g_iniPathW);
     } else {
@@ -253,6 +260,7 @@ static void LoadConfig(ServerConfig& cfg) {
             else                                     cfg.file_sort = 0;
         }
         cfg.search_max_results = GetPrivateProfileIntA("search", "max_results", 500, g_iniPathA);
+        cfg.crypt_max_concurrent = GetPrivateProfileIntA("crypt", "max_concurrent", 3, g_iniPathA);
         GetPrivateProfileStringA("baiqin", "IP", "0.0.0.0", cfg.ip, 64, g_iniPathA);
         GetPrivateProfileStringA("upload", "temp_upload_dir", "", cfg.temp_upload_dir, 260, g_iniPathA);
     }
@@ -267,6 +275,8 @@ static void LoadConfig(ServerConfig& cfg) {
     if (cfg.search_max_depth > 1000) cfg.search_max_depth = 1000;
     if (cfg.search_max_results < 1) cfg.search_max_results = 1;
     if (cfg.search_max_results > 1000) cfg.search_max_results = 1000;
+    if (cfg.crypt_max_concurrent < 1) cfg.crypt_max_concurrent = 1;
+    if (cfg.crypt_max_concurrent > 16) cfg.crypt_max_concurrent = 16;
 
     // 临时分片目录: 未配置则默认 exe目录\temp_upload
     if (cfg.temp_upload_dir[0] == '\0') {
@@ -440,8 +450,16 @@ typedef int          (*PFN_ApiProtectedCount)(void);
 typedef unsigned int (*PFN_ApiProtectedHash)(void);
 typedef int          (*PFN_ApiProtectedList)(char* outJson, int outJsonSize);
 typedef int          (*PFN_ApiIsProtectedName)(const char* utf8Name);
+// ---- 新增: 文件对称加解密导出函数指针 ----
+typedef int (*PFN_ApiCryptFile)(const char* path, char* outJson, int outJsonSize);
+typedef int (*PFN_ApiCryptStatus)(const char* path, char* outJson, int outJsonSize);
+typedef int (*PFN_ApiCryptAsync)(const char* path, int kind, char* outJson, int outJsonSize);
+typedef int (*PFN_ApiCryptList)(char* outJson, int outJsonSize);
+typedef int (*PFN_ApiCryptBatchAsync)(const char* pathsJson, int kind, char* outJson, int outJsonSize);
+typedef int (*PFN_ApiCryptIsBusy)(void);
 // ---- 新增: 分片上传三个导出函数指针 ----
 typedef void (*PFN_ApiSetUploadLimit)(int maxFiles);
+typedef void (*PFN_ApiSetCryptConcurrency)(int n);
 typedef int (*PFN_ApiUploadInit)(const char* dirPath, const char* fileName,
                                  long long fileSize, int chunkSize,
                                  const char* tempDir,
@@ -480,8 +498,17 @@ static PFN_ApiProtectedCount    g_fnProtCount = NULL;
 static PFN_ApiProtectedHash     g_fnProtHash  = NULL;
 static PFN_ApiProtectedList     g_fnProtList  = NULL;
 static PFN_ApiIsProtectedName   g_fnProtCheck = NULL;
+// ---- 新增: 文件对称加解密函数指针对象 ----
+static PFN_ApiCryptFile    g_fnEncryptFile = NULL;
+static PFN_ApiCryptFile    g_fnDecryptFile = NULL;
+static PFN_ApiCryptStatus  g_fnCryptStatus = NULL;
+static PFN_ApiCryptAsync   g_fnCryptAsync  = NULL;
+static PFN_ApiCryptList    g_fnCryptList   = NULL;
+static PFN_ApiCryptBatchAsync g_fnCryptBatch = NULL;
+static PFN_ApiCryptIsBusy  g_fnCryptBusy   = NULL;
 // ---- 新增: 分片上传函数指针对象 ----
 static PFN_ApiSetUploadLimit g_fnSetUploadLimit = NULL;
+static PFN_ApiSetCryptConcurrency g_fnSetCryptConcurrency = NULL;
 static PFN_ApiUploadInit   g_fnUploadInit  = NULL;
 static PFN_ApiUploadChunk  g_fnUploadChunk = NULL;
 static PFN_ApiUploadMerge  g_fnUploadMerge = NULL;
@@ -490,6 +517,10 @@ static PFN_UploadQueueGenPage  g_fnUqPage     = NULL;
 static PFN_UploadQueueGenData  g_fnUqData     = NULL;
 static PFN_UploadQueueSetLimit g_fnUqSetLimit = NULL;
 static PFN_ApiUploadCancel     g_fnUploadCancel = NULL;
+
+// ---- 宿主在线 / 收尾等待标志(供路由闸判定; 标志位用 volatile 即可) ----
+static volatile bool g_hostOnline  = true;   // 宿主 WebService 是否在线; 查询失败按在线
+static volatile bool g_stopPending = false;  // 已收到退出事件, 等待加解密排空中
 
 static bool LoadDlls() {
     char dir[MAX_PATH];
@@ -511,6 +542,7 @@ static bool LoadDlls() {
     // ---- 新增: 获取分片上传三个导出函数 ----
     g_fnUploadInit  = (PFN_ApiUploadInit) GetProcAddress(g_hFileApi, "ApiUploadInit");
     g_fnSetUploadLimit = (PFN_ApiSetUploadLimit)GetProcAddress(g_hFileApi, "ApiSetUploadLimit");
+    g_fnSetCryptConcurrency = (PFN_ApiSetCryptConcurrency)GetProcAddress(g_hFileApi, "ApiSetCryptConcurrency");
     g_fnUploadChunk = (PFN_ApiUploadChunk)GetProcAddress(g_hFileApi, "ApiUploadChunk");
     g_fnUploadMerge = (PFN_ApiUploadMerge)GetProcAddress(g_hFileApi, "ApiUploadMerge");
 
@@ -537,6 +569,14 @@ static bool LoadDlls() {
     g_fnProtHash  = (PFN_ApiProtectedHash)    GetProcAddress(g_hFileApi, "ApiProtectedHash");
     g_fnProtList  = (PFN_ApiProtectedList)    GetProcAddress(g_hFileApi, "ApiProtectedList");
     g_fnProtCheck = (PFN_ApiIsProtectedName)  GetProcAddress(g_hFileApi, "ApiIsProtectedName");
+    // ---- 新增: 文件对称加解密接口(可选绑定, 旧 DLL 缺失时对应路由返回 500) ----
+    g_fnEncryptFile = (PFN_ApiCryptFile)   GetProcAddress(g_hFileApi, "ApiEncryptFile");
+    g_fnDecryptFile = (PFN_ApiCryptFile)   GetProcAddress(g_hFileApi, "ApiDecryptFile");
+    g_fnCryptStatus = (PFN_ApiCryptStatus) GetProcAddress(g_hFileApi, "ApiCryptStatus");
+    g_fnCryptAsync = (PFN_ApiCryptAsync) GetProcAddress(g_hFileApi, "ApiCryptAsync");
+    g_fnCryptList   = (PFN_ApiCryptList)   GetProcAddress(g_hFileApi, "ApiCryptList");
+    g_fnCryptBatch  = (PFN_ApiCryptBatchAsync) GetProcAddress(g_hFileApi, "ApiCryptBatchAsync");
+    g_fnCryptBusy   = (PFN_ApiCryptIsBusy) GetProcAddress(g_hFileApi, "ApiCryptIsBusy");
     // 必选接口校验: ApiUpload 已被分片上传接口替代, 不再作为必选
     // 分片上传三接口为新增核心功能, 缺失则视为加载失败
     if (!g_fnIndex || !g_fnList || !g_fnDownload ||
@@ -565,6 +605,8 @@ static void UnloadDlls() {
     g_fnUploadChunk = NULL;
     g_fnUploadMerge = NULL;
     g_fnSetUploadLimit = NULL;
+    g_fnSetCryptConcurrency = NULL;
+    g_fnCryptBusy = NULL;
     if (g_hUploadQueue) { FreeLibrary(g_hUploadQueue); g_hUploadQueue = NULL; }
     g_fnUqPage = NULL;
     g_fnUqData = NULL;
@@ -857,6 +899,31 @@ static int GetJsonIntValue(const std::string& json, const char* key) {
     return (int)GetJsonInt64Value(json, key);
 }
 
+// 提取 JSON 中某个数组字段的原文(含方括号), 交给 FileApi 解析路径清单
+static std::string GetJsonArrayRawValue(const std::string& json, const char* key) {
+    std::string search = "\"";
+    search += key;
+    search += "\"";
+    size_t pos = json.find(search);
+    if (pos == std::string::npos) return "";
+    pos += search.size();
+    while (pos < json.size() && (json[pos] == ' ' || json[pos] == '\t' ||
+           json[pos] == '\r' || json[pos] == '\n')) pos++;
+    if (pos >= json.size() || json[pos] != ':') return "";
+    pos++;
+    while (pos < json.size() && (json[pos] == ' ' || json[pos] == '\t' ||
+           json[pos] == '\r' || json[pos] == '\n')) pos++;
+    if (pos >= json.size() || json[pos] != '[') return "";
+    size_t start = pos;
+    int depth = 0;
+    while (pos < json.size()) {
+        if (json[pos] == '[') ++depth;
+        else if (json[pos] == ']') { --depth; if (depth == 0) { ++pos; break; } }
+        ++pos;
+    }
+    return json.substr(start, pos - start);
+}
+
 //FIX: 前向声明 SendAll, 因为 ReadHttpRequest 中处理 Expect:100-continue 需要调用它
 static bool SendAll(SOCKET client, const char* data, int len);
 
@@ -1062,6 +1129,20 @@ static DWORD WINAPI ClientThread(LPVOID param) {
     if (req.method == "OPTIONS") {
         SendOptions(client);
     }
+    // 写指令闸: 宿主离线或等待收尾期间, 拒绝所有 POST 写操作; GET 只读照常开放
+    else if (req.method == "POST" && (g_stopPending || !g_hostOnline)) {
+        const char* body = "{\"ok\":false,\"err\":\"Host service not running, write operation rejected\"}";
+        SendHttpResponse(client, 503, "Service Unavailable", "application/json; charset=utf-8", body, (int)strlen(body));
+    }
+    // ---- 路由: GET /api/status -> 宿主在线/收尾等待/加解密忙 状态(供前端置灰按钮) ----
+    else if (req.method == "GET" && req.path == "/api/status") {
+        int busy = g_fnCryptBusy ? g_fnCryptBusy() : 0;
+        char buf[256];
+        int len = snprintf(buf, sizeof(buf),
+            "{\"ok\":true,\"online\":%s,\"stopping\":%s,\"busy\":%d}",
+            g_hostOnline ? "true" : "false", g_stopPending ? "true" : "false", busy);
+        SendJson(client, buf, len);
+    }
     // ---- 路由: GET / 或 /index.html -> 渲染主页 ----
     else if (req.method == "GET" && (req.path == "/" || req.path == "/index.html")) {
         std::vector<char> pageBuf(262144); // 256KB 线程局部缓冲区
@@ -1101,6 +1182,16 @@ static DWORD WINAPI ClientThread(LPVOID param) {
         else {
             std::vector<char> qbuf(1048576); // 1MB
             int qlen = g_fnDeleteList(qbuf.data(), (int)qbuf.size());
+            if (qlen > 0) { SendJson(client, qbuf.data(), qlen); }
+            else { Send500(client); }
+        }
+    }
+    // ---- 路由: GET /Uploadqueue/crypdata -> 加解密任务 JSON 数据(队列页轮询) ----
+    else if (req.method == "GET" && req.path == "/Uploadqueue/crypdata") {
+        if (!g_fnCryptList) { Send404(client); }
+        else {
+            std::vector<char> qbuf(1048576); // 1MB
+            int qlen = g_fnCryptList(qbuf.data(), (int)qbuf.size());
             if (qlen > 0) { SendJson(client, qbuf.data(), qlen); }
             else { Send500(client); }
         }
@@ -1456,6 +1547,108 @@ static DWORD WINAPI ClientThread(LPVOID param) {
             }
         }
     }
+    // ---- 路由: POST /api/encrypt (别名 /encrypt) -> 异步提交加密任务(进度见上传队列) ----
+    else if (req.method == "POST" && (req.path == "/api/encrypt" || req.path == "/encrypt")) {
+        if (!g_fnCryptAsync) {
+            Send500(client);
+        } else {
+            std::string cryptPath = GetJsonStrValue(req.body, "path");
+            if (cryptPath.empty()) cryptPath = UrlDecode(GetQueryParam(req.query, "path"));
+            if (cryptPath.empty()) {
+                const char* errParam = u8"{\"ok\":false,\"err\":\"参数无效\"}";
+                SendJson(client, errParam, (int)strlen(errParam));
+            } else {
+                {
+                    char uip[64]; GetClientIp(client, uip, sizeof(uip));
+                    char line[700];
+                    snprintf(line, sizeof(line), u8"提交加密任务: %s  %s", uip, cryptPath.c_str());
+                    AppendEventLog(line);
+                }
+                std::vector<char> jsonBuf(4096);
+                int len = g_fnCryptAsync(cryptPath.c_str(), 0, jsonBuf.data(), (int)jsonBuf.size());
+                if (len > 0) {
+                    SendJson(client, jsonBuf.data(), len);
+                } else {
+                    Send400(client, u8"加密失败");
+                }
+            }
+        }
+    }
+    // ---- 路由: POST /api/decrypt (别名 /decrypt) -> 异步提交解密任务(进度见上传队列) ----
+    else if (req.method == "POST" && (req.path == "/api/decrypt" || req.path == "/decrypt")) {
+        if (!g_fnCryptAsync) {
+            Send500(client);
+        } else {
+            std::string cryptPath = GetJsonStrValue(req.body, "path");
+            if (cryptPath.empty()) cryptPath = UrlDecode(GetQueryParam(req.query, "path"));
+            if (cryptPath.empty()) {
+                const char* errParam = u8"{\"ok\":false,\"err\":\"参数无效\"}";
+                SendJson(client, errParam, (int)strlen(errParam));
+            } else {
+                {
+                    char uip[64]; GetClientIp(client, uip, sizeof(uip));
+                    char line[700];
+                    snprintf(line, sizeof(line), u8"提交解密任务: %s  %s", uip, cryptPath.c_str());
+                    AppendEventLog(line);
+                }
+                std::vector<char> jsonBuf(4096);
+                int len = g_fnCryptAsync(cryptPath.c_str(), 1, jsonBuf.data(), (int)jsonBuf.size());
+                if (len > 0) {
+                    SendJson(client, jsonBuf.data(), len);
+                } else {
+                    Send400(client, u8"解密失败");
+                }
+            }
+        }
+    }
+    // ---- 路由: POST /api/crypt/batch -> 批量加解密(勾选文件/文件夹递归, 进度见上传队列) ----
+    else if (req.method == "POST" && req.path == "/api/crypt/batch") {
+        if (!g_fnCryptBatch) {
+            Send500(client);
+        } else {
+            int kind = GetJsonIntValue(req.body, "kind");
+            std::string paths = GetJsonArrayRawValue(req.body, "paths");
+            if (paths.empty() || (kind != 0 && kind != 1)) {
+                const char* errParam = u8"{\"ok\":false,\"err\":\"参数无效\"}";
+                SendJson(client, errParam, (int)strlen(errParam));
+            } else {
+                {
+                    char uip[64]; GetClientIp(client, uip, sizeof(uip));
+                    char line[700];
+                    snprintf(line, sizeof(line), u8"提交批量%s任务: %s",
+                             (kind == 0) ? "加密" : "解密", uip);
+                    AppendEventLog(line);
+                }
+                std::vector<char> jsonBuf(4096);
+                int len = g_fnCryptBatch(paths.c_str(), kind, jsonBuf.data(), (int)jsonBuf.size());
+                if (len > 0) {
+                    SendJson(client, jsonBuf.data(), len);
+                } else {
+                    Send400(client, (kind == 0) ? u8"批量加密失败" : u8"批量解密失败");
+                }
+            }
+        }
+    }
+    // ---- 路由: GET /api/crypt/status?path= -> 只读探测是否为本站加密文件 ----
+    else if (req.method == "GET" && req.path == "/api/crypt/status") {
+        if (!g_fnCryptStatus) {
+            Send500(client);
+        } else {
+            std::string cryptPath = UrlDecode(GetQueryParam(req.query, "path"));
+            if (cryptPath.empty()) {
+                const char* errParam = u8"{\"ok\":false,\"err\":\"参数无效\"}";
+                SendJson(client, errParam, (int)strlen(errParam));
+            } else {
+                std::vector<char> jsonBuf(1024);
+                int len = g_fnCryptStatus(cryptPath.c_str(), jsonBuf.data(), (int)jsonBuf.size());
+                if (len > 0) {
+                    SendJson(client, jsonBuf.data(), len);
+                } else {
+                    Send500(client);
+                }
+            }
+        }
+    }
     // ---- 其他 -> 404 ----
     else {
         DebugLog("[404] Method=%s Path=%s", req.method.c_str(), req.path.c_str());  //FIX: 记录 404 请求便于排查路由问题
@@ -1550,6 +1743,9 @@ int main() {
     if (g_fnUqSetLimit) {
         g_fnUqSetLimit(g_config.max_upload_files);
     }
+    if (g_fnSetCryptConcurrency) {
+        g_fnSetCryptConcurrency(g_config.crypt_max_concurrent);
+    }
     if (g_fnSetUploadLimit) {
         g_fnSetUploadLimit(g_config.max_upload_files);
     }
@@ -1612,11 +1808,22 @@ int main() {
     // 原阻塞 accept 改为 select(500ms超时), 每轮循环先检测命名关闭事件
     // 收到事件信号 -> break 跳出循环 -> 执行完整资源释放优雅退出
     int mainServiceCheckCounter = 0;  // 每4130ms(约8轮×500ms)检测一次主服务
+    bool hostGoneLogged = false;      // 宿主已掉线且加解密收尾等待中(仅记一次日志)
+    bool stopLogged = false;          // 退出等待日志(仅记一次)
     while (true) {
-        // 1. 非阻塞检测关闭事件
+        // 1. 非阻塞检测关闭事件: 若仍有加解密在跑, 留循环等排空后再退出, 不卸载 DLL
         if (WaitForSingleObject(g_hShutdownEvent, 0) == WAIT_OBJECT_0) {
-            DebugLog("Shutdown event signaled, exiting main loop gracefully");
-            break;
+            g_stopPending = true;
+            int cryptBusy = g_fnCryptBusy ? g_fnCryptBusy() : 0;
+            if (cryptBusy == 1) {
+                if (!stopLogged) {
+                    DebugLog("Shutdown event signaled, crypt task running, stay alive until finish");
+                    stopLogged = true;
+                }
+            } else {
+                DebugLog("Shutdown event signaled, exiting main loop gracefully");
+                break;
+            }
         }
         // 2. select 超时轮询(替代阻塞 accept), 500ms 超时
         fd_set readSet = {};
@@ -1631,7 +1838,7 @@ int main() {
             Sleep(100);
             continue;
         }
-        // 3. 有新连接到达才调用 accept
+        // 3. 有新连接到达才调用 accept (等待收尾期间仍开放只读查看, 写指令由路由闸拦截)
         if (selRet > 0 && FD_ISSET(listenSock, &readSet)) {
             SOCKET client = accept(listenSock, NULL, NULL);
             if (client == INVALID_SOCKET) continue;
@@ -1644,13 +1851,27 @@ int main() {
                 closesocket(client);
             }
         }
-        // 4. 每4.13秒检测主服务是否还在运行, 不在则静默退出
+        // 4. 每4.13秒检测主服务是否还在运行
         mainServiceCheckCounter++;
         if (mainServiceCheckCounter >= 8) {  // 8*500ms ≈ 4000ms, 接近4.13秒
             mainServiceCheckCounter = 0;
-            if (!IsMainServiceRunning()) {
-                DebugLog("Main service not running, exiting silently");
-                break;
+            bool hostUp = IsMainServiceRunning();
+            g_hostOnline = hostUp;
+            if (!hostUp) {
+                // 宿主退出/被强杀: 若仍有排队或进行中的加解密任务, 保留本服务等待收尾,
+                // 后台任务跑完前不退出、不卸载 DLL; 加解密空闲(或忙状态接口缺失)才优雅退出
+                int cryptBusy = g_fnCryptBusy ? g_fnCryptBusy() : 0;
+                if (cryptBusy == 1) {
+                    if (!hostGoneLogged) {
+                        DebugLog("Main service exited, crypt task running, stay alive until finish");
+                        hostGoneLogged = true;
+                    }
+                } else {
+                    DebugLog("Main service not running, exiting silently");
+                    break;
+                }
+            } else {
+                hostGoneLogged = false;  // 宿主恢复运行, 复位等待标记
             }
         }
     }

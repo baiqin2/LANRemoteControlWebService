@@ -25,6 +25,13 @@
 //     ExitHotkey 留空(等号后无值) 表示"不使用退出快捷键": 不注册任何组合键,
 //       此时只能通过远程停止(AllowRemoteStop=1) 或 看门狗(WatchdogMinutes>0) 退出;
 //       若同时禁止远程停止且未启用看门狗, 视为无任何退出通道, 拒绝进入全屏并写日志。
+//     StrictMode 默认 1(严格模式开启): 装 WH_KEYBOARD_LL 吞掉 Win/Alt+Tab/Alt+Esc/
+//       Ctrl+Esc/Alt+F4; 需要放行时在 ini 里显式写 StrictMode=0。
+//
+//   会话弹窗: 03 运行期间本进程监听 \\.\pipe\Baiqin03Popup, 收到文本后读同目录
+//     BaiqinSessionPopupConfig.ini, 直接把 k04.gif/k05.gif/文字画在全屏窗口客户区;
+//     不另建窗口, 因此不与全屏置顶/抢前台冲突, 也不依赖 BaiqinSessionPopup.exe。
+//     03 未运行时由网页服务回落到 BaiqinSessionPopup.exe 显示(其窗口照旧置顶)。
 //
 //   系统边界(无法也不应拦截, 详见交付说明):
 //     安全注意序列进入的安全桌面、系统锁定/切换用户、
@@ -50,10 +57,15 @@
 #endif
 
 #include <windows.h>
+#include <objidl.h>
+#include <gdiplus.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+#pragma comment(lib, "gdiplus.lib")
+#pragma comment(lib, "msimg32.lib")
 
 // ============================================================================
 // 常量与共享标识
@@ -71,8 +83,24 @@
 
 #define IDT_REASSERT        1
 #define IDT_WATCHDOG        2
+#define IDT_POPUP           3
 #define HOTKEY_ID_PRIMARY   1
 #define HOTKEY_ID_SPARE     2
+
+// ---- 内嵌会话弹窗(03 运行期间由 03 自己显示, 不走 BaqinSessionPopup.exe) ----
+//   消息通道: 命名管道 \\.\pipe\Baiqin03Popup(UTF-8 文本), 服务端 /notify 优先投递到这里
+//   版式来源: 同目录 BaiqinSessionPopupConfig.ini, 每次弹出时现读(只读不写)
+//   绘制方式: 画在全屏窗口自身客户区, 不另建窗口 -> 不与置顶/抢前台策略冲突
+#define BQ03_MSG_POPUP      (WM_APP + 2)          // 管道线程 -> 主线程
+#define BQ03_POPUP_PIPE     L"\\\\.\\pipe\\Baiqin03Popup"
+#define BQ03_POPUP_INI      L"BaiqinSessionPopupConfig.ini"
+#define BQ03_POPUP_W        480
+#define BQ03_POPUP_H        200
+#define BQ03_POPUP_ANIM_MS  100
+#define BQ03_POPUP_STATIC_MS 5000     // 非跑马灯: 静态显示时长(毫秒)
+#define BQ03_POPUP_FADE_STEP  15      // 淡出透明度步长(每 100ms 一档)
+#define BQ03_POPUP_SCROLL_PASSES 2    // 跑马灯: 完整跑完几趟后淡出
+#define BQ03_POPUP_MAX_CHARS 2047
 
 // 进程退出码(二次启动使用独立退出码, 与正常退出区分)
 #define EXIT_OK             0
@@ -124,6 +152,8 @@ static BOOL         g_bq03_hotkey2Registered = FALSE;
 static int          g_bq03_exitReason = BQ03_EXIT_HOTKEY;
 static WCHAR        g_bq03_exeDir[MAX_PATH] = { 0 };
 static WCHAR        g_bq03_iniPath[MAX_PATH] = { 0 };
+static BOOL         g_popup_visible  = FALSE;   // 内嵌会话弹窗是否显示中
+static HANDLE       g_popup_pipeQuit = NULL;    // 弹窗管道线程退出事件
 
 // ============================================================================
 // 日志(诊断用途, 不是运行状态标记, 不参与任何单实例判定)
@@ -453,7 +483,8 @@ static void Bq03_LoadConfig(void)
     g_bq03_cfg.bgColor = Bq03_ParseColor(color);
 
     g_bq03_cfg.hideCursor    = (Bq03_GetIntKey(L"HideCursor", 1) != 0);
-    g_bq03_cfg.strictMode    = (Bq03_GetIntKey(L"StrictMode", 0) != 0);
+    // 严格模式默认开启(键缺失即按 1 补写); 需要放行时在 ini 里显式写 StrictMode=0
+    g_bq03_cfg.strictMode    = (Bq03_GetIntKey(L"StrictMode", 1) != 0);
     g_bq03_cfg.allowRemoteStop = (Bq03_GetIntKey(L"AllowRemoteStop", 1) != 0);
 }
 
@@ -619,8 +650,10 @@ static void Bq03_ForceForeground(HWND hwnd)
 static void Bq03_ReassertTopmost(void)
 {
     if (!g_bq03_hwnd || g_bq03_exiting) return;
+    // SWP_NOREDRAW: 只是把自己提到置顶带最上层, 不让系统因 z 序变化把整窗重绘一遍,
+    //   否则每 200ms 一次整窗重绘会让弹窗"一闪一闪"(内容不变, 只是白重绘)
     SetWindowPos(g_bq03_hwnd, HWND_TOPMOST, 0, 0, 0, 0,
-                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOREDRAW);
     if (GetForegroundWindow() != g_bq03_hwnd)
     {
         Bq03_ForceForeground(g_bq03_hwnd);
@@ -759,9 +792,550 @@ static void Bq03_RequestExit(int reason)
     {
         KillTimer(g_bq03_hwnd, IDT_REASSERT);
         KillTimer(g_bq03_hwnd, IDT_WATCHDOG);
+        KillTimer(g_bq03_hwnd, IDT_POPUP);
+        g_popup_visible = FALSE;
+        if (g_popup_pipeQuit) SetEvent(g_popup_pipeQuit);   // 唤醒管道线程(由 CancelSynchronousIo 打断阻塞)
         DestroyWindow(g_bq03_hwnd);                    // WM_DESTROY 中 PostQuitMessage
         g_bq03_hwnd = NULL;
     }
+}
+
+// ============================================================================
+// 内嵌会话弹窗: k04.gif / k05.gif / 文字
+//   03 运行时由 03 自己读 BaiqinSessionPopupConfig.ini 并画在全屏画面上,
+//   从而不依赖 BaiqinSessionPopup.exe(其窗口会被全屏置顶盖住)。
+// ============================================================================
+struct Bq03PopupCfg
+{
+    WCHAR fontName[64];
+    int   fontSize;
+    BOOL  fontBold;
+    COLORREF textColor;
+    RECT  textRect;              // 相对弹窗左上角
+    int   scrollThreshold;
+    int   scrollSpeed;
+    int   scrollLeft;            // 相对弹窗左上角
+    int   scrollRight;
+    RECT  k04;                   // 相对弹窗左上角
+    RECT  k05;
+};
+
+static Bq03PopupCfg     g_popup_cfg;
+static RECT             g_popup_rect;                          // 客户区坐标
+static WCHAR            g_popup_text[BQ03_POPUP_MAX_CHARS + 1] = { 0 };
+static Gdiplus::Bitmap* g_popup_k04       = NULL;
+static Gdiplus::Bitmap* g_popup_k05       = NULL;
+static UINT             g_popup_k04Count  = 0;
+static UINT             g_popup_k05Count  = 0;
+static UINT             g_popup_k04Frame  = 0;
+static UINT             g_popup_k05Frame  = 0;
+static Gdiplus::REAL    g_popup_textW     = 0;
+static Gdiplus::REAL    g_popup_scrollX   = 0;
+static BOOL             g_popup_needScroll = FALSE;
+static int              g_popup_tick       = 0;    // 存活计数(100ms/帧)
+static int              g_popup_scrollPass  = 0;    // 跑马灯已完成趟数
+static BOOL             g_popup_fading      = FALSE;
+static int              g_popup_fade        = 255;
+static BOOL             g_popup_dbgLogged  = FALSE;  // 本次弹窗是否已写诊断日志(每轮一次性)
+static HDC              g_popup_offDC       = NULL;  // 淡出用离屏位图
+static HBITMAP          g_popup_offBmp      = NULL;
+static HGDIOBJ          g_popup_offOld      = NULL;
+static ULONG_PTR        g_bq03_gdiToken   = 0;
+static HANDLE           g_popup_pipeThr   = NULL;
+
+// 读取弹窗版式: 每次弹出时现读, 缺失/非法一律回退内置默认值, 不回写文件
+static void Bq03_PopupLoadConfig(void)
+{
+    WCHAR ini[MAX_PATH] = { 0 };
+    _snwprintf_s(ini, MAX_PATH, _TRUNCATE, L"%s%s", g_bq03_exeDir, BQ03_POPUP_INI);
+    BOOL exists = (GetFileAttributesW(ini) != INVALID_FILE_ATTRIBUTES);
+
+    ZeroMemory(&g_popup_cfg, sizeof(g_popup_cfg));
+
+    WCHAR buf[128] = { 0 };
+    GetPrivateProfileStringW(L"TextStyle", L"FontName", L"KaiTi", buf, 128, ini);
+    wcsncpy_s(g_popup_cfg.fontName, 64, buf, _TRUNCATE);
+
+    g_popup_cfg.fontSize = GetPrivateProfileIntW(L"TextStyle", L"FontSize", 22, ini);
+    if (g_popup_cfg.fontSize < 6 || g_popup_cfg.fontSize > 200) g_popup_cfg.fontSize = 22;
+
+    GetPrivateProfileStringW(L"TextStyle", L"FontWeight", L"normal", buf, 128, ini);
+    g_popup_cfg.fontBold = (_wcsicmp(buf, L"bold") == 0);
+
+    int r = GetPrivateProfileIntW(L"TextStyle", L"TextColorR", 0, ini);
+    int g = GetPrivateProfileIntW(L"TextStyle", L"TextColorG", 0, ini);
+    int b = GetPrivateProfileIntW(L"TextStyle", L"TextColorB", 0, ini);
+    if (r < 0) r = 0; if (r > 255) r = 255;
+    if (g < 0) g = 0; if (g > 255) g = 255;
+    if (b < 0) b = 0; if (b > 255) b = 255;
+    g_popup_cfg.textColor = RGB((BYTE)r, (BYTE)g, (BYTE)b);
+
+    g_popup_cfg.textRect.left   = GetPrivateProfileIntW(L"TextLayout", L"RectLeft",   195, ini);
+    g_popup_cfg.textRect.top    = GetPrivateProfileIntW(L"TextLayout", L"RectTop",     50, ini);
+    g_popup_cfg.textRect.right  = GetPrivateProfileIntW(L"TextLayout", L"RectRight",  460, ini);
+    g_popup_cfg.textRect.bottom = GetPrivateProfileIntW(L"TextLayout", L"RectBottom", 155, ini);
+    if (g_popup_cfg.textRect.right <= g_popup_cfg.textRect.left)
+    {
+        g_popup_cfg.textRect.left = 195;
+        g_popup_cfg.textRect.right = 460;
+    }
+    if (g_popup_cfg.textRect.bottom <= g_popup_cfg.textRect.top)
+    {
+        g_popup_cfg.textRect.top = 50;
+        g_popup_cfg.textRect.bottom = 155;
+    }
+
+    g_popup_cfg.scrollThreshold = GetPrivateProfileIntW(L"TextScroll", L"ScrollThreshold", 10, ini);
+    g_popup_cfg.scrollSpeed     = GetPrivateProfileIntW(L"TextScroll", L"ScrollSpeed",      2, ini);
+    g_popup_cfg.scrollLeft      = GetPrivateProfileIntW(L"TextScroll", L"ScrollLeft",     210, ini);
+    g_popup_cfg.scrollRight     = GetPrivateProfileIntW(L"TextScroll", L"ScrollRight",    445, ini);
+    if (g_popup_cfg.scrollSpeed <= 0) g_popup_cfg.scrollSpeed = 2;
+    if (g_popup_cfg.scrollRight <= g_popup_cfg.scrollLeft)
+    {
+        g_popup_cfg.scrollLeft = 210;
+        g_popup_cfg.scrollRight = 445;
+    }
+
+    g_popup_cfg.k04.left   = GetPrivateProfileIntW(L"ImageLayout", L"K04X",   0, ini);
+    g_popup_cfg.k04.top    = GetPrivateProfileIntW(L"ImageLayout", L"K04Y",  10, ini);
+    g_popup_cfg.k04.right  = g_popup_cfg.k04.left + GetPrivateProfileIntW(L"ImageLayout", L"K04W", 180, ini);
+    g_popup_cfg.k04.bottom = g_popup_cfg.k04.top  + GetPrivateProfileIntW(L"ImageLayout", L"K04H", 180, ini);
+
+    g_popup_cfg.k05.left   = GetPrivateProfileIntW(L"ImageLayout", L"K05X", 180, ini);
+    g_popup_cfg.k05.top    = GetPrivateProfileIntW(L"ImageLayout", L"K05Y",  30, ini);
+    g_popup_cfg.k05.right  = g_popup_cfg.k05.left + GetPrivateProfileIntW(L"ImageLayout", L"K05W", 290, ini);
+    g_popup_cfg.k05.bottom = g_popup_cfg.k05.top  + GetPrivateProfileIntW(L"ImageLayout", L"K05H", 140, ini);
+
+    Bq03_Log("弹窗配置: ini存在=%d 字号=%d 阈值=%d 滚动左=%d 滚动右=%d 文字左=%d 文字右=%d 文字矩形宽=%d",
+             (int)exists, g_popup_cfg.fontSize, g_popup_cfg.scrollThreshold,
+             g_popup_cfg.scrollLeft, g_popup_cfg.scrollRight,
+             g_popup_cfg.textRect.left, g_popup_cfg.textRect.right,
+             g_popup_cfg.textRect.right - g_popup_cfg.textRect.left);
+
+    if (!exists)
+        Bq03_Log("会话弹窗配置不存在, 使用内置默认版式");
+}
+
+// 字体兜底: 配置字体 -> 系统默认 GUI 字体 -> Microsoft YaHei UI
+static void Bq03_PopupResolveFont(WCHAR* out, int cchOut)
+{
+    if (!out || cchOut <= 0) return;
+    out[0] = L'\0';
+
+    if (g_popup_cfg.fontName[0])
+    {
+        Gdiplus::FontFamily ff(g_popup_cfg.fontName);
+        if (ff.GetLastStatus() == Gdiplus::Ok)
+        {
+            wcsncpy_s(out, (size_t)cchOut, g_popup_cfg.fontName, _TRUNCATE);
+            return;
+        }
+    }
+    HFONT hSys = (HFONT)GetStockObject(DEFAULT_GUI_FONT);
+    LOGFONTW lf;
+    ZeroMemory(&lf, sizeof(lf));
+    if (hSys && GetObjectW(hSys, sizeof(lf), &lf) && lf.lfFaceName[0])
+    {
+        wcsncpy_s(out, (size_t)cchOut, lf.lfFaceName, _TRUNCATE);
+        return;
+    }
+    wcsncpy_s(out, (size_t)cchOut, L"Microsoft YaHei UI", _TRUNCATE);
+}
+
+static void Bq03_PopupReleaseGifs(void)
+{
+    if (g_popup_k04) { delete g_popup_k04; g_popup_k04 = NULL; }
+    if (g_popup_k05) { delete g_popup_k05; g_popup_k05 = NULL; }
+    g_popup_k04Count = 0;
+    g_popup_k05Count = 0;
+    g_popup_k04Frame = 0;
+    g_popup_k05Frame = 0;
+}
+
+// 图片缺失时尝试让同目录的 BaiqinDynamicImageLibrary.exe 释放资源(与弹窗程序一致)
+static void Bq03_PopupEnsureResources(void)
+{
+    WCHAR p4[MAX_PATH] = { 0 }, p5[MAX_PATH] = { 0 };
+    _snwprintf_s(p4, MAX_PATH, _TRUNCATE, L"%sk04.gif", g_bq03_exeDir);
+    _snwprintf_s(p5, MAX_PATH, _TRUNCATE, L"%sk05.gif", g_bq03_exeDir);
+    if (GetFileAttributesW(p4) != INVALID_FILE_ATTRIBUTES &&
+        GetFileAttributesW(p5) != INVALID_FILE_ATTRIBUTES)
+        return;
+
+    WCHAR lib[MAX_PATH] = { 0 };
+    _snwprintf_s(lib, MAX_PATH, _TRUNCATE, L"%sBaiqinDynamicImageLibrary.exe", g_bq03_exeDir);
+    if (GetFileAttributesW(lib) == INVALID_FILE_ATTRIBUTES) return;
+
+    STARTUPINFOW si;
+    PROCESS_INFORMATION pi;
+    ZeroMemory(&si, sizeof(si));
+    si.cb = sizeof(si);
+    ZeroMemory(&pi, sizeof(pi));
+    if (CreateProcessW(lib, NULL, NULL, NULL, FALSE, 0, NULL, g_bq03_exeDir, &si, &pi))
+    {
+        WaitForSingleObject(pi.hProcess, 10000);
+        CloseHandle(pi.hProcess);
+        CloseHandle(pi.hThread);
+    }
+}
+
+static void Bq03_PopupLoadGifOne(const WCHAR* path, Gdiplus::Bitmap** outBmp, UINT* outCount)
+{
+    *outBmp = NULL;
+    *outCount = 0;
+    if (GetFileAttributesW(path) == INVALID_FILE_ATTRIBUTES) return;
+
+    Gdiplus::Bitmap* bmp = Gdiplus::Bitmap::FromFile(path, FALSE);
+    if (!bmp || bmp->GetLastStatus() != Gdiplus::Ok)
+    {
+        if (bmp) delete bmp;
+        return;
+    }
+    UINT dimCount = bmp->GetFrameDimensionsCount();
+    if (dimCount == 0)
+    {
+        *outBmp = bmp;
+        *outCount = 1;
+        return;
+    }
+    GUID dim;
+    bmp->GetFrameDimensionsList(&dim, dimCount);
+    UINT count = bmp->GetFrameCount(&dim);
+    *outBmp = bmp;
+    *outCount = (count == 0) ? 1 : count;
+}
+
+static BOOL Bq03_PopupEnsureGifs(void)
+{
+    if (g_popup_k04 && g_popup_k05) return TRUE;
+    if (!g_bq03_gdiToken) return FALSE;
+
+    Bq03_PopupEnsureResources();
+    Bq03_PopupReleaseGifs();
+
+    WCHAR p4[MAX_PATH] = { 0 }, p5[MAX_PATH] = { 0 };
+    _snwprintf_s(p4, MAX_PATH, _TRUNCATE, L"%sk04.gif", g_bq03_exeDir);
+    _snwprintf_s(p5, MAX_PATH, _TRUNCATE, L"%sk05.gif", g_bq03_exeDir);
+    Bq03_PopupLoadGifOne(p4, &g_popup_k04, &g_popup_k04Count);
+    Bq03_PopupLoadGifOne(p5, &g_popup_k05, &g_popup_k05Count);
+
+    if (!g_popup_k04 || !g_popup_k05)
+        Bq03_Log("会话弹窗图片缺失或无法解析: k04=%d 帧 k05=%d 帧, 仅显示文字",
+                 (int)g_popup_k04Count, (int)g_popup_k05Count);
+    return (g_popup_k04 && g_popup_k05);
+}
+
+static BOOL Bq03_PopupEnsureOffscreen(HDC refDc)
+{
+    if (g_popup_offDC && g_popup_offBmp) return TRUE;
+    if (g_popup_offDC) { DeleteDC(g_popup_offDC); g_popup_offDC = NULL; }
+    if (g_popup_offBmp) { DeleteObject(g_popup_offBmp); g_popup_offBmp = NULL; }
+    g_popup_offDC = CreateCompatibleDC(refDc);
+    if (!g_popup_offDC) return FALSE;
+    g_popup_offBmp = CreateCompatibleBitmap(refDc, BQ03_POPUP_W, BQ03_POPUP_H);
+    if (!g_popup_offBmp) { DeleteDC(g_popup_offDC); g_popup_offDC = NULL; return FALSE; }
+    g_popup_offOld = SelectObject(g_popup_offDC, g_popup_offBmp);
+    return TRUE;
+}
+
+static void Bq03_PopupFreeOffscreen(void)
+{
+    if (g_popup_offOld && g_popup_offDC) SelectObject(g_popup_offDC, g_popup_offOld);
+    if (g_popup_offBmp) { DeleteObject(g_popup_offBmp); g_popup_offBmp = NULL; }
+    if (g_popup_offDC) { DeleteDC(g_popup_offDC); g_popup_offDC = NULL; }
+    g_popup_offOld = NULL;
+}
+
+// 弹窗内容绘制到给定 Graphics; ox/oy 为弹窗在目标上的原点, 离屏合成时传 0,0
+static void Bq03_PopupDrawContent(Gdiplus::Graphics& g, INT ox, INT oy)
+{
+    GUID dim;
+    if (g_popup_k04 && g_popup_k04Count > 1)
+    {
+        g_popup_k04->GetFrameDimensionsList(&dim, 1);
+        g_popup_k04->SelectActiveFrame(&dim, g_popup_k04Frame % g_popup_k04Count);
+    }
+    if (g_popup_k04)
+    {
+        g.DrawImage(g_popup_k04,
+                    (INT)(ox + g_popup_cfg.k04.left), (INT)(oy + g_popup_cfg.k04.top),
+                    (INT)(g_popup_cfg.k04.right - g_popup_cfg.k04.left),
+                    (INT)(g_popup_cfg.k04.bottom - g_popup_cfg.k04.top));
+    }
+    if (g_popup_k05 && g_popup_k05Count > 1)
+    {
+        g_popup_k05->GetFrameDimensionsList(&dim, 1);
+        g_popup_k05->SelectActiveFrame(&dim, g_popup_k05Frame % g_popup_k05Count);
+    }
+    if (g_popup_k05)
+    {
+        g.DrawImage(g_popup_k05,
+                    (INT)(ox + g_popup_cfg.k05.left), (INT)(oy + g_popup_cfg.k05.top),
+                    (INT)(g_popup_cfg.k05.right - g_popup_cfg.k05.left),
+                    (INT)(g_popup_cfg.k05.bottom - g_popup_cfg.k05.top));
+    }
+
+    if (g_popup_text[0])
+    {
+        WCHAR face[64] = { 0 };
+        Bq03_PopupResolveFont(face, 64);
+        Gdiplus::FontFamily family(face);
+        Gdiplus::Font font(&family, (Gdiplus::REAL)g_popup_cfg.fontSize,
+                           g_popup_cfg.fontBold ? Gdiplus::FontStyleBold
+                                                : Gdiplus::FontStyleRegular,
+                           Gdiplus::UnitPixel);
+        Gdiplus::SolidBrush brush(Gdiplus::Color(255,
+            GetRValue(g_popup_cfg.textColor),
+            GetGValue(g_popup_cfg.textColor),
+            GetBValue(g_popup_cfg.textColor)));
+
+        Gdiplus::RectF layoutRect(
+            (Gdiplus::REAL)(ox + g_popup_cfg.textRect.left),
+            (Gdiplus::REAL)(oy + g_popup_cfg.textRect.top),
+            (Gdiplus::REAL)(g_popup_cfg.textRect.right - g_popup_cfg.textRect.left),
+            (Gdiplus::REAL)(g_popup_cfg.textRect.bottom - g_popup_cfg.textRect.top));
+
+        Gdiplus::RectF textBound;
+        g.MeasureString(g_popup_text, -1, &font, Gdiplus::PointF(0, 0), &textBound);
+        g_popup_textW = textBound.Width;
+
+        Gdiplus::REAL scrollAreaW =
+            (Gdiplus::REAL)(g_popup_cfg.scrollRight - g_popup_cfg.scrollLeft);
+        g_popup_needScroll = ((int)wcslen(g_popup_text) > g_popup_cfg.scrollThreshold)
+                          && (g_popup_textW > scrollAreaW);
+
+        if (!g_popup_dbgLogged)
+        {
+            g_popup_dbgLogged = TRUE;
+            Bq03_Log("弹窗测量: 字数=%d 阈值=%d 文字宽=%.1f 滚动区宽=%.1f 文字矩形宽=%d 需跑马灯=%d",
+                     (int)wcslen(g_popup_text), g_popup_cfg.scrollThreshold,
+                     g_popup_textW, scrollAreaW,
+                     g_popup_cfg.textRect.right - g_popup_cfg.textRect.left,
+                     (int)g_popup_needScroll);
+        }
+
+        if (g_popup_needScroll)
+        {
+            Gdiplus::RectF clip((Gdiplus::REAL)(ox + g_popup_cfg.scrollLeft),
+                                layoutRect.Y, scrollAreaW, layoutRect.Height);
+            g.SetClip(clip);
+            Gdiplus::StringFormat sf;
+            sf.SetAlignment(Gdiplus::StringAlignmentNear);
+            sf.SetLineAlignment(Gdiplus::StringAlignmentCenter);
+            Gdiplus::RectF textRect((Gdiplus::REAL)ox + g_popup_scrollX, layoutRect.Y,
+                                    g_popup_textW, layoutRect.Height);
+            g.DrawString(g_popup_text, -1, &font, textRect, &sf, &brush);
+            g.ResetClip();
+        }
+        else
+        {
+            Gdiplus::StringFormat sf;
+            sf.SetAlignment(Gdiplus::StringAlignmentCenter);
+            sf.SetLineAlignment(Gdiplus::StringAlignmentCenter);
+            g.DrawString(g_popup_text, -1, &font, layoutRect, &sf, &brush);
+        }
+    }
+}
+
+// 把弹窗内容直接合成到目标 DC(坐标取客户区绝对位置)
+//   调用方负责先把底(背景色)铺好; 这里只叠加图片/文字, 不做任何清屏或中间贴图,
+//   保证整帧只有一次最终输出, 不会出现"先擦掉再画回来"的闪烁。
+//   淡出帧: 先画到离屏位图, 再按当前透明度 AlphaBlend 整体合成, 背景仍由调用方铺好。
+static void Bq03_PopupCompose(HDC target)
+{
+    if (!g_popup_visible || !target) return;
+    INT ox = g_popup_rect.left;
+    INT oy = g_popup_rect.top;
+
+    Gdiplus::Graphics g(target);
+    g.SetSmoothingMode(Gdiplus::SmoothingModeHighQuality);
+    g.SetInterpolationMode(Gdiplus::InterpolationModeHighQualityBicubic);
+
+    if (g_popup_fade >= 255)
+    {
+        Bq03_PopupDrawContent(g, ox, oy);
+        return;
+    }
+
+    if (!Bq03_PopupEnsureOffscreen(target))
+    {
+        Bq03_PopupDrawContent(g, ox, oy);
+        return;
+    }
+    Gdiplus::Graphics og(g_popup_offDC);
+    og.SetSmoothingMode(Gdiplus::SmoothingModeHighQuality);
+    og.SetInterpolationMode(Gdiplus::InterpolationModeHighQualityBicubic);
+    og.Clear(Gdiplus::Color(0, 0, 0, 0));
+    Bq03_PopupDrawContent(og, 0, 0);
+
+    BLENDFUNCTION bf = { AC_SRC_OVER, 0, (BYTE)g_popup_fade, AC_SRC_ALPHA };
+    AlphaBlend(target, ox, oy, BQ03_POPUP_W, BQ03_POPUP_H,
+               g_popup_offDC, 0, 0, BQ03_POPUP_W, BQ03_POPUP_H, bf);
+}
+
+// ---- 全屏窗口后台缓冲: 整帧先在内存里拼好, 再一次性 BitBlt 到窗口 ----
+static HDC     g_bq03_backDC  = NULL;
+static HBITMAP g_bq03_backBmp = NULL;
+static HGDIOBJ g_bq03_backOld = NULL;
+static int     g_bq03_backW   = 0;
+static int     g_bq03_backH   = 0;
+
+static void Bq03_FreeBackBuffer(void)
+{
+    if (g_bq03_backDC)
+    {
+        if (g_bq03_backOld) SelectObject(g_bq03_backDC, g_bq03_backOld);
+        if (g_bq03_backBmp) DeleteObject(g_bq03_backBmp);
+        DeleteDC(g_bq03_backDC);
+    }
+    g_bq03_backDC = NULL;
+    g_bq03_backBmp = NULL;
+    g_bq03_backOld = NULL;
+    g_bq03_backW = 0;
+    g_bq03_backH = 0;
+}
+
+static BOOL Bq03_EnsureBackBuffer(HDC dc, int w, int h)
+{
+    if (w <= 0 || h <= 0) return FALSE;
+    if (g_bq03_backDC && g_bq03_backW == w && g_bq03_backH == h) return TRUE;
+
+    Bq03_FreeBackBuffer();
+    g_bq03_backDC = CreateCompatibleDC(dc);
+    if (!g_bq03_backDC) return FALSE;
+    g_bq03_backBmp = CreateCompatibleBitmap(dc, w, h);
+    if (!g_bq03_backBmp)
+    {
+        DeleteDC(g_bq03_backDC);
+        g_bq03_backDC = NULL;
+        return FALSE;
+    }
+    g_bq03_backOld = SelectObject(g_bq03_backDC, g_bq03_backBmp);
+    g_bq03_backW = w;
+    g_bq03_backH = h;
+    return TRUE;
+}
+
+static void Bq03_PopupShow(const WCHAR* text)
+{
+    if (!g_bq03_hwnd) return;
+    if (!text) text = L"";
+
+    wcsncpy_s(g_popup_text, BQ03_POPUP_MAX_CHARS + 1, text, _TRUNCATE);
+
+    Bq03_PopupLoadConfig();
+    Bq03_PopupEnsureGifs();
+
+    g_popup_k04Frame = 0;
+    g_popup_k05Frame = 0;
+    g_popup_needScroll = FALSE;
+    g_popup_scrollX = (Gdiplus::REAL)g_popup_cfg.scrollRight;
+    g_popup_textW = 0;
+    g_popup_tick = 0;
+    g_popup_scrollPass = 0;
+    g_popup_fading = FALSE;
+    g_popup_fade = 255;
+    g_popup_dbgLogged = FALSE;
+
+    // 位置: 主屏居中(远端截图取主屏 BitBlt), 再换算成客户区坐标
+    int sx = GetSystemMetrics(SM_CXSCREEN);
+    int sy = GetSystemMetrics(SM_CYSCREEN);
+    POINT pt;
+    pt.x = (sx - BQ03_POPUP_W) / 2;
+    pt.y = (sy - BQ03_POPUP_H) / 2;
+    if (pt.x < 0) pt.x = 0;
+    if (pt.y < 0) pt.y = 0;
+    ScreenToClient(g_bq03_hwnd, &pt);
+
+    g_popup_rect.left   = pt.x;
+    g_popup_rect.top    = pt.y;
+    g_popup_rect.right  = pt.x + BQ03_POPUP_W;
+    g_popup_rect.bottom = pt.y + BQ03_POPUP_H;
+
+    g_popup_visible = TRUE;
+    InvalidateRect(g_bq03_hwnd, &g_popup_rect, FALSE);
+    SetTimer(g_bq03_hwnd, IDT_POPUP, BQ03_POPUP_ANIM_MS, NULL);
+
+    Bq03_Log("会话弹窗: 文字=%d 字 位置=%ld,%ld 尺寸=%dx%d 图片=%d/%d",
+             (int)wcslen(g_popup_text), (long)g_popup_rect.left, (long)g_popup_rect.top,
+             BQ03_POPUP_W, BQ03_POPUP_H,
+             (int)g_popup_k04Count, (int)g_popup_k05Count);
+}
+
+static void Bq03_PopupHide(void)
+{
+    if (!g_popup_visible) return;
+    g_popup_visible = FALSE;
+    if (g_bq03_hwnd)
+    {
+        KillTimer(g_bq03_hwnd, IDT_POPUP);
+        InvalidateRect(g_bq03_hwnd, &g_popup_rect, FALSE);
+    }
+}
+
+// 管道线程: 监听 \\.\pipe\Baiqin03Popup, 每条消息为一段 UTF-8 文本
+static DWORD WINAPI Bq03_PopupPipeThread(LPVOID)
+{
+    while (WaitForSingleObject(g_popup_pipeQuit, 0) != WAIT_OBJECT_0)
+    {
+        HANDLE pipe = CreateNamedPipeW(BQ03_POPUP_PIPE,
+                                       PIPE_ACCESS_DUPLEX,
+                                       PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_WAIT,
+                                       1, 8192, 8192, 0, NULL);
+        if (pipe == INVALID_HANDLE_VALUE)
+        {
+            Sleep(200);
+            continue;
+        }
+
+        BOOL connected = ConnectNamedPipe(pipe, NULL) ? TRUE
+                        : (GetLastError() == ERROR_PIPE_CONNECTED);
+        if (connected)
+        {
+            char buf[4096];
+            DWORD rd = 0;
+            ZeroMemory(buf, sizeof(buf));
+            if (ReadFile(pipe, buf, sizeof(buf) - 1, &rd, NULL) && rd > 0)
+            {
+                buf[rd] = '\0';
+                UINT cp = CP_UTF8;
+                int wlen = MultiByteToWideChar(cp, 0, buf, (int)rd, NULL, 0);
+                if (wlen <= 0)
+                {
+                    cp = CP_ACP;
+                    wlen = MultiByteToWideChar(cp, 0, buf, (int)rd, NULL, 0);
+                }
+                if (wlen > 0)
+                {
+                    WCHAR* full = (WCHAR*)malloc(((size_t)wlen + 1) * sizeof(WCHAR));
+                    if (full)
+                    {
+                        int got = MultiByteToWideChar(cp, 0, buf, (int)rd, full, wlen);
+                        if (got > 0)
+                        {
+                            full[got] = L'\0';
+                            size_t keep = ((size_t)got > BQ03_POPUP_MAX_CHARS)
+                                        ? (size_t)BQ03_POPUP_MAX_CHARS : (size_t)got;
+                            WCHAR* pw = (WCHAR*)malloc((keep + 1) * sizeof(WCHAR));
+                            if (pw)
+                            {
+                                memcpy(pw, full, keep * sizeof(WCHAR));
+                                pw[keep] = L'\0';
+                                if (g_bq03_hwnd)
+                                    PostMessageW(g_bq03_hwnd, BQ03_MSG_POPUP, 0, (LPARAM)pw);
+                                else
+                                    free(pw);
+                            }
+                        }
+                        free(full);
+                    }
+                }
+            }
+            DisconnectNamedPipe(pipe);
+        }
+        CloseHandle(pipe);
+    }
+    return 0;
 }
 
 // ============================================================================
@@ -772,20 +1346,38 @@ static LRESULT CALLBACK Bq03_WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
     switch (msg)
     {
     case WM_ERASEBKGND:
-    {
-        HDC dc = (HDC)wParam;
-        RECT rc;
-        GetClientRect(hwnd, &rc);
-        FillRect(dc, &rc, g_bq03_brush);
+        // 背景不在这里刷: 整帧都在 WM_PAINT 的后台缓冲里拼好后一次性贴出。
+        // 若在这里先刷一遍背景, 每次整窗重绘都会"先擦掉弹窗、再画回来" -> 一闪一闪。
         return 1;
-    }
     case WM_PAINT:
     {
         PAINTSTRUCT ps;
         HDC dc = BeginPaint(hwnd, &ps);
-        RECT rc;
-        GetClientRect(hwnd, &rc);
-        FillRect(dc, &rc, g_bq03_brush);
+        RECT rcClient;
+        GetClientRect(hwnd, &rcClient);
+        int W = rcClient.right - rcClient.left;
+        int H = rcClient.bottom - rcClient.top;
+
+        RECT rcUpd = ps.rcPaint;
+        if (rcUpd.right <= rcUpd.left || rcUpd.bottom <= rcUpd.top) rcUpd = rcClient;
+
+        if (W > 0 && H > 0 && Bq03_EnsureBackBuffer(dc, W, H))
+        {
+            // 1) 后台缓冲里铺背景(只铺本次要更新的区域)
+            FillRect(g_bq03_backDC, &rcUpd, g_bq03_brush);
+            // 2) 弹窗合成到同一张缓冲里(不再是先画窗口再叠一层)
+            Bq03_PopupCompose(g_bq03_backDC);
+            // 3) 一次性贴到窗口, 整个更新区只有这一次输出
+            BitBlt(dc, rcUpd.left, rcUpd.top,
+                   rcUpd.right - rcUpd.left, rcUpd.bottom - rcUpd.top,
+                   g_bq03_backDC, rcUpd.left, rcUpd.top, SRCCOPY);
+        }
+        else
+        {
+            // 兜底: 后台缓冲创建失败时直接画(内容一致, 只是没有整帧原子性)
+            FillRect(dc, &rcUpd, g_bq03_brush);
+            Bq03_PopupCompose(dc);
+        }
         EndPaint(hwnd, &ps);
         return 0;
     }
@@ -836,7 +1428,67 @@ static LRESULT CALLBACK Bq03_WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
             Bq03_RequestExit(BQ03_EXIT_WATCHDOG);
             return 0;
         }
+        if (wParam == IDT_POPUP)
+        {
+            if (g_popup_visible)
+            {
+                if (g_popup_k04Count > 1) g_popup_k04Frame = (g_popup_k04Frame + 1) % g_popup_k04Count;
+                if (g_popup_k05Count > 1) g_popup_k05Frame = (g_popup_k05Frame + 1) % g_popup_k05Count;
+                if (g_popup_needScroll)
+                {
+                    g_popup_scrollX -= (Gdiplus::REAL)g_popup_cfg.scrollSpeed;
+                    if (g_popup_scrollX + g_popup_textW < (Gdiplus::REAL)g_popup_cfg.scrollLeft)
+                    {
+                        g_popup_scrollX = (Gdiplus::REAL)g_popup_cfg.scrollRight;
+                        g_popup_scrollPass++;   // 完整跑完一趟
+                    }
+                }
+
+                // 生命周期: 静态满 5 秒 / 跑马灯满 2 趟 -> 进入淡出
+                if (!g_popup_fading)
+                {
+                    BOOL startFade = FALSE;
+                    if (g_popup_needScroll)
+                    {
+                        if (g_popup_scrollPass >= BQ03_POPUP_SCROLL_PASSES) startFade = TRUE;
+                    }
+                    else
+                    {
+                        g_popup_tick++;
+                        if (g_popup_tick >= BQ03_POPUP_STATIC_MS / BQ03_POPUP_ANIM_MS) startFade = TRUE;
+                    }
+                    if (startFade) g_popup_fading = TRUE;
+                }
+
+                if (g_popup_fading)
+                {
+                    g_popup_fade -= BQ03_POPUP_FADE_STEP;
+                    if (g_popup_fade <= 0)
+                    {
+                        g_popup_fade = 0;
+                        Bq03_PopupHide();
+                    }
+                }
+                if (g_popup_visible) InvalidateRect(hwnd, &g_popup_rect, FALSE);
+            }
+            else
+            {
+                KillTimer(hwnd, IDT_POPUP);
+            }
+            return 0;
+        }
         break;
+
+    case BQ03_MSG_POPUP:
+    {
+        WCHAR* pw = (WCHAR*)lParam;
+        if (pw)
+        {
+            Bq03_PopupShow(pw);
+            free(pw);
+        }
+        return 0;
+    }
 
     case BQ03_MSG_EXIT:
         if (g_bq03_cfg.allowRemoteStop)
@@ -865,6 +1517,16 @@ int WINAPI wWinMain(_In_ HINSTANCE hInstance,
 
     Bq03_EnableDpiAware();
     if (!Bq03_InitExeDir()) return EXIT_FAILURE;
+
+    // ---- 0. GDI+ 初始化(会话弹窗绘制 k04/k05 与文字需要) ----
+    {
+        Gdiplus::GdiplusStartupInput gsi;
+        if (Gdiplus::GdiplusStartup(&g_bq03_gdiToken, &gsi, NULL) != Gdiplus::Ok)
+        {
+            g_bq03_gdiToken = 0;
+            Bq03_Log("GDI+ 初始化失败, 会话弹窗将只能显示背景");
+        }
+    }
 
     // ---- 1. 单实例: 只依内核命名互斥体, 不使用任何磁盘文件或标记 ----
     g_bq03_mutex = CreateMutexW(NULL, TRUE, BQ03_MUTEX_GLOBAL);
@@ -1061,6 +1723,21 @@ int WINAPI wWinMain(_In_ HINSTANCE hInstance,
             Bq03_Log("退出事件监听线程创建失败(错误码 %lu)", (unsigned long)GetLastError());
     }
 
+    // ---- 11b. 会话弹窗管道监听线程(03 在运行 -> 弹窗由本进程自己画) ----
+    g_popup_pipeQuit = CreateEventW(NULL, TRUE, FALSE, NULL);
+    if (g_popup_pipeQuit)
+    {
+        g_popup_pipeThr = CreateThread(NULL, 0, Bq03_PopupPipeThread, NULL, 0, NULL);
+        if (g_popup_pipeThr)
+            Bq03_Log("会话弹窗通道已就绪: %ls", BQ03_POPUP_PIPE);
+        else
+            Bq03_Log("会话弹窗管道线程创建失败(错误码 %lu)", (unsigned long)GetLastError());
+    }
+    else
+    {
+        Bq03_Log("会话弹窗管道退出事件创建失败(错误码 %lu)", (unsigned long)GetLastError());
+    }
+
     Bq03_ForceForeground(g_bq03_hwnd);
     Bq03_Log("全屏窗口已创建: 矩形 %ld,%ld %ldx%ld 覆盖=%ls 置顶间隔=%dms 严格模式=%d 看门狗=%d分",
              (long)rc.left, (long)rc.top,
@@ -1110,6 +1787,25 @@ int WINAPI wWinMain(_In_ HINSTANCE hInstance,
     }
     if (g_bq03_exitEvent) { CloseHandle(g_bq03_exitEvent); g_bq03_exitEvent = NULL; }
     if (g_bq03_quitEvent) { CloseHandle(g_bq03_quitEvent); g_bq03_quitEvent = NULL; }
+
+    // ---- 13b. 收尾: 停弹窗管道线程 -> 释放图片 -> 关闭 GDI+ ----
+    if (g_popup_pipeThr)
+    {
+        CancelSynchronousIo(g_popup_pipeThr);          // 打断 ConnectNamedPipe/ReadFile 的阻塞
+        WaitForSingleObject(g_popup_pipeThr, 2000);
+        CloseHandle(g_popup_pipeThr);
+        g_popup_pipeThr = NULL;
+    }
+    if (g_popup_pipeQuit) { CloseHandle(g_popup_pipeQuit); g_popup_pipeQuit = NULL; }
+    Bq03_PopupReleaseGifs();
+    Bq03_PopupFreeOffscreen();
+    Bq03_FreeBackBuffer();
+    if (g_bq03_gdiToken)
+    {
+        Gdiplus::GdiplusShutdown(g_bq03_gdiToken);
+        g_bq03_gdiToken = 0;
+    }
+
     if (g_bq03_brush) { DeleteObject(g_bq03_brush); g_bq03_brush = NULL; }
     UnregisterClassW(BQ03_WND_CLASS, hInstance);
     if (g_bq03_mutex) { CloseHandle(g_bq03_mutex); g_bq03_mutex = NULL; }

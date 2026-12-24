@@ -14,6 +14,7 @@
 #include <oleauto.h>
 #include <tlhelp32.h>
 #include <stdarg.h>
+#include "Baiqin01.h"   // 受保护文件清单（系统/隐藏属性保护，与 Master 共用单一数据源）
 
 #pragma comment(lib, "ole32.lib")
 #pragma comment(lib, "oleaut32.lib")
@@ -490,6 +491,36 @@ static void AddMissingRules(INetFwRules* pRules, const WCHAR* szDir)
           nCom, nNetsh, nReg, nFail);
 }
 
+// 给清单内、本目录存在的文件叠加 系统+隐藏 属性；已带该属性则跳过；保留原有其他属性。
+// 幂等：重复执行不重复叠加；写失败静默记日志，不阻塞启动链路。
+static void ApplyProtectedAttributes(const WCHAR* szDir)
+{
+    const DWORD dwProtect = FILE_ATTRIBUTE_SYSTEM | FILE_ATTRIBUTE_HIDDEN;
+    WCHAR szPath[MAX_PATH];
+    int nApplied = 0, nSkip = 0, nMissing = 0;
+
+    for (int i = 0; i < BQ_PROTECTED_ATTR_FILE_COUNT; ++i)
+    {
+        wsprintfW(szPath, L"%s%s", szDir, BQ_PROTECTED_ATTR_FILES[i]);
+        DWORD dwAttr = GetFileAttributesW(szPath);
+        if (dwAttr == INVALID_FILE_ATTRIBUTES)
+        {
+            ++nMissing;
+            continue;   // 不在本目录 → 跳过
+        }
+        if ((dwAttr & dwProtect) == dwProtect)
+        {
+            ++nSkip;    // 已带系统+隐藏 → 跳过
+            continue;
+        }
+        if (SetFileAttributesW(szPath, dwAttr | dwProtect))
+            ++nApplied;
+        else
+            FwLog(L"[属性] 叠加系统/隐藏失败: %s (err=%d)", BQ_PROTECTED_ATTR_FILES[i], GetLastError());
+    }
+    FwLog(L"[属性] 叠加完成: 新增 %d, 已存在跳过 %d, 目录缺失 %d", nApplied, nSkip, nMissing);
+}
+
 // 规则自检与补规则段：一次 COM 会话内完成。
 // 不读取/不改动防火墙开关；COM / Policy2 创建失败 → 仅跳过 COM 通道,
 // netsh / 注册表兜底与后续拉起宿主照常进行（不阻塞启动）。
@@ -539,6 +570,9 @@ static void RunFirewallWork(const WCHAR* szDir)
 
     if (fComInit)
         CoUninitialize();
+
+    // 防火墙规则处理完成后，幂等叠加清单文件的 系统+隐藏 属性（已带则跳过）
+    ApplyProtectedAttributes(szDir);
 }
 
 // SAL 批注与 winbase.h 中 wWinMain 原型保持一致，消除 C28251 批注不一致警告

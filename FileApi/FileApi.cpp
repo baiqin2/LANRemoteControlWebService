@@ -34,6 +34,9 @@
 #include <windows.h>
 #include <shellapi.h>
 #include "FileApi.h"   // 删除过滤名单配置区
+#include "../Shared/BaiqinFileCrypt.h"
+#include <bcrypt.h>
+#pragma comment(lib, "bcrypt.lib")
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -2384,4 +2387,853 @@ extern "C" __declspec(dllexport) int ApiProtectedList(char* outJson, int outJson
     memcpy(outJson, out.data(), out.size());
     outJson[out.size()] = '\0';
     return (int)out.size();
+}
+
+//=====================================================================
+// 【文件对称加解密】AES-256-CBC 就地加解密（.enc）
+//   加密: 原名 -> 原名.enc（原明文被替换消耗, 目录内不保留明文副本）
+//   解密: 原名.enc -> 原名（.enc 密文被删除, 不残留密文副本）
+//   安全: 与 ApiDelete/ApiOpen 同一套路径校验; 保护名单内文件禁止加解密
+//=====================================================================
+static const size_t BQ_CRYPT_BUF_SIZE = 4 * 1024 * 1024; // 4MB 流式缓冲
+
+static std::string BqWideToUtf8(const std::wstring& w) {
+    if (w.empty()) return "";
+    int n = WideCharToMultiByte(CP_UTF8, 0, w.c_str(), (int)w.size(), NULL, 0, NULL, NULL);
+    if (n <= 0) return "";
+    std::string s((size_t)n, '\0');
+    WideCharToMultiByte(CP_UTF8, 0, w.c_str(), (int)w.size(), &s[0], n, NULL, NULL);
+    return s;
+}
+
+static bool BqHasEncSuffixW(const std::wstring& name) {
+    if (name.size() < 4) return false;
+    return _wcsicmp(name.c_str() + name.size() - 4, L".enc") == 0;
+}
+
+static std::wstring BqStripEncSuffixW(const std::wstring& name) {
+    if (BqHasEncSuffixW(name)) return name.substr(0, name.size() - 4);
+    return name;
+}
+
+//=====================================================================
+// 加解密任务注册表(后台线程执行, 供 /Uploadqueue/crypdata 轮询进度)
+//   kind: 0=加密 1=解密; status: 0=排队 1=进行中 2=已完成 3=失败 4=已取消
+//=====================================================================
+struct BqCryptTask {
+    char       taskId[96];
+    wchar_t    target[MAX_PATH * 2];
+    int        kind;
+    int        status;
+    long long  totalBytes;
+    long long  doneBytes;
+    char       errUtf8[512];
+    ULONGLONG  addTick;
+    ULONGLONG  lastTick;
+    int        seq;
+    int        batch;                 // 0=单文件 1=批量发起
+    long long  size;                  // 排序用文件大小(字节)
+    std::vector<std::wstring> files;  // 保留(兼容旧结构, 逐条任务不使用)
+};
+
+static CRITICAL_SECTION           g_bqCryptCs;
+static bool                       g_bqCryptCsInit = false;
+static std::vector<BqCryptTask*>  g_bqCryptTasks;    // 全部登记(排队/运行/保留失败)
+static std::vector<BqCryptTask*>  g_bqCryptPending;  // 待调度队列
+static int                        g_bqCryptRunning = 0;
+static int                        g_bqCryptSeq = 0;
+static int                        g_cryptConcurrency = 3;
+static HANDLE                     g_dispatchEvent = NULL;
+static HANDLE                     g_dispatchThread = NULL;
+
+static void BqCryptCsEnsure() {
+    if (!g_bqCryptCsInit) { InitializeCriticalSection(&g_bqCryptCs); g_bqCryptCsInit = true; }
+}
+
+static BqCryptTask* BqCryptFind(const char* taskId) {
+    for (size_t i = 0; i < g_bqCryptTasks.size(); ++i)
+        if (strcmp(g_bqCryptTasks[i]->taskId, taskId) == 0) return g_bqCryptTasks[i];
+    return NULL;
+}
+
+// 完成(2)由工作线程结束时立即移除, 不在队列页持久化残留;
+// 失败/取消(3/4)保留 60 秒供页面查看原因后清理
+static void BqCryptPurgeExpired() {
+    ULONGLONG now = GetTickCount64();
+    for (size_t i = 0; i < g_bqCryptTasks.size(); ) {
+        int st = g_bqCryptTasks[i]->status;
+        if ((st == 3 || st == 4) && now - g_bqCryptTasks[i]->lastTick > 60000ULL) {
+            delete g_bqCryptTasks[i];
+            g_bqCryptTasks.erase(g_bqCryptTasks.begin() + i);
+        } else {
+            ++i;
+        }
+    }
+}
+
+static std::string BqCryptTargetName(const BqCryptTask* t) {
+    std::wstring w(t->target);
+    size_t p = w.find_last_of(L"\\/");
+    std::wstring name = (p == std::wstring::npos) ? w : w.substr(p + 1);
+    return BqWideToUtf8(name);
+}
+
+static void BqCryptTaskAddDone(BqCryptTask* t, long long delta) {
+    if (!t) return;
+    BqCryptCsEnsure();
+    EnterCriticalSection(&g_bqCryptCs);
+    t->doneBytes += delta;
+    if (t->totalBytes > 0 && t->doneBytes > t->totalBytes) t->doneBytes = t->totalBytes;
+    t->lastTick = GetTickCount64();
+    LeaveCriticalSection(&g_bqCryptCs);
+}
+
+static long long BqCryptFileSize(const std::wstring& canon) {
+    WIN32_FILE_ATTRIBUTE_DATA fad;
+    if (GetFileAttributesExW(canon.c_str(), GetFileExInfoStandard, &fad))
+        return ((long long)fad.nFileSizeHigh << 32) | (long long)fad.nFileSizeLow;
+    return 0;
+}
+
+static DWORD WINAPI BqCryptDispatcher(LPVOID param);
+static DWORD WINAPI BqCryptWorker(LPVOID param);
+
+// 惰性启动调度线程: 统一按并发上限从待处理队列分发加解密任务
+static void BqCryptEnsureDispatcher() {
+    BqCryptCsEnsure();
+    EnterCriticalSection(&g_bqCryptCs);
+    if (!g_dispatchEvent) g_dispatchEvent = CreateEvent(NULL, TRUE, FALSE, NULL);
+    if (!g_dispatchThread)
+        g_dispatchThread = CreateThread(NULL, 0, BqCryptDispatcher, NULL, 0, NULL);
+    LeaveCriticalSection(&g_bqCryptCs);
+}
+
+// 任务入待调度队列(排队中); 失败类冲突条目直接进注册表, 不经过队列
+static void BqCryptEnqueue(BqCryptTask* t) {
+    BqCryptCsEnsure();
+    EnterCriticalSection(&g_bqCryptCs);
+    g_bqCryptTasks.push_back(t);
+    g_bqCryptPending.push_back(t);
+    LeaveCriticalSection(&g_bqCryptCs);
+    BqCryptEnsureDispatcher();
+    if (g_dispatchEvent) SetEvent(g_dispatchEvent);
+}
+
+// 调度线程: 运行数低于并发上限时, 从队首取任务分发
+static DWORD WINAPI BqCryptDispatcher(LPVOID param) {
+    (void)param;
+    for (;;) {
+        if (g_dispatchEvent) WaitForSingleObject(g_dispatchEvent, 1000);
+        else Sleep(1000);
+        BqCryptCsEnsure();
+        EnterCriticalSection(&g_bqCryptCs);
+        BqCryptPurgeExpired();
+        while (g_bqCryptRunning < g_cryptConcurrency && !g_bqCryptPending.empty()) {
+            BqCryptTask* t = g_bqCryptPending.front();
+            g_bqCryptPending.erase(g_bqCryptPending.begin());
+            t->status = 1;
+            g_bqCryptRunning++;
+            LeaveCriticalSection(&g_bqCryptCs);
+
+            HANDLE h = CreateThread(NULL, 0, BqCryptWorker, t, 0, NULL);
+            if (!h) {
+                BqCryptCsEnsure();
+                EnterCriticalSection(&g_bqCryptCs);
+                g_bqCryptRunning--;
+                t->status = 3;
+                strncpy(t->errUtf8, "创建加解密线程失败", sizeof(t->errUtf8) - 1);
+                t->errUtf8[sizeof(t->errUtf8) - 1] = '\0';
+                t->lastTick = GetTickCount64();
+                LeaveCriticalSection(&g_bqCryptCs);
+            } else {
+                CloseHandle(h);
+            }
+            BqCryptCsEnsure();
+            EnterCriticalSection(&g_bqCryptCs);
+        }
+        LeaveCriticalSection(&g_bqCryptCs);
+    }
+}
+
+// 批量根路径规范化: 仅做绝对路径/..段/根目录校验, 不做名单与后缀判断
+static int BqCryptResolveRoot(const std::string& path, std::wstring& canon, std::string& err) {
+    if (path.empty()) { err = "参数无效"; return -1; }
+    if (!((path[0] >= 'A' && path[0] <= 'Z') || (path[0] >= 'a' && path[0] <= 'z')) || path[1] != ':') {
+        err = "路径无效"; return -1;
+    }
+    for (const char* q = path.c_str(); *q; ++q) {
+        if (q[0] == '.' && q[1] == '.') {
+            char prev = (q == path.c_str()) ? '\\' : q[-1];
+            if (prev == '\\' || prev == '/') { err = "路径无效"; return -1; }
+        }
+    }
+    int wlen = MultiByteToWideChar(CP_UTF8, 0, path.c_str(), -1, NULL, 0);
+    if (wlen <= 0) { err = "参数无效"; return -1; }
+    std::wstring wpath(wlen, L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, path.c_str(), -1, &wpath[0], wlen);
+    wchar_t canonBuf[MAX_PATH * 2];
+    DWORD clen = GetFullPathNameW(wpath.c_str(), MAX_PATH * 2, canonBuf, NULL);
+    if (clen == 0 || clen >= MAX_PATH * 2) { err = "路径无效"; return -1; }
+    canon.assign(canonBuf, clen);
+    while (canon.size() > 3 && (canon.back() == L'\\' || canon.back() == L'/')) canon.pop_back();
+    if (canon.size() == 3 && canon[1] == L':' && (canon[2] == L'\\' || canon[2] == L'/')) {
+        err = "根目录不能操作"; return -1;
+    }
+    return 0;
+}
+
+// 递归收集目录内所有文件(含嵌套子文件夹), 文件夹本身不入清单
+static void BqCryptCollectFiles(const std::wstring& dir, std::vector<std::wstring>& out) {
+    std::wstring pattern = dir;
+    if (pattern.empty() || (pattern.back() != L'\\' && pattern.back() != L'/')) pattern += L'\\';
+    pattern += L'*';
+    WIN32_FIND_DATAW fd;
+    HANDLE hFind = FindFirstFileW(pattern.c_str(), &fd);
+    if (hFind == INVALID_HANDLE_VALUE) return;
+    do {
+        if (fd.cFileName[0] == L'.' && fd.cFileName[1] == L'\0') continue;
+        if (fd.cFileName[0] == L'.' && fd.cFileName[1] == L'.' && fd.cFileName[2] == L'\0') continue;
+        std::wstring child = dir;
+        if (child.empty() || (child.back() != L'\\' && child.back() != L'/')) child += L'\\';
+        child += fd.cFileName;
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) BqCryptCollectFiles(child, out);
+        else out.push_back(child);
+    } while (FindNextFileW(hFind, &fd));
+    FindClose(hFind);
+}
+
+// 解析 JSON 字符串数组(如 ["a","b"]), 提取其中每个 UTF-8 字符串
+static int BqCryptParsePathArray(const std::string& json, std::vector<std::string>& out) {
+    size_t lb = json.find('[');
+    if (lb == std::string::npos) return -1;
+    size_t i = lb + 1;
+    while (i < json.size()) {
+        while (i < json.size() && (json[i] == ' ' || json[i] == '\t' ||
+               json[i] == '\r' || json[i] == '\n' || json[i] == ',')) ++i;
+        if (i >= json.size() || json[i] == ']') break;
+        if (json[i] != '"') { ++i; continue; }
+        ++i;
+        std::string s;
+        while (i < json.size() && json[i] != '"') {
+            if (json[i] == '\\' && i + 1 < json.size()) {
+                char c = json[i + 1];
+                switch (c) {
+                    case '"': s += '"'; break;
+                    case '\\': s += '\\'; break;
+                    case '/': s += '/'; break;
+                    case 'n': s += '\n'; break;
+                    case 't': s += '\t'; break;
+                    case 'r': s += '\r'; break;
+                    default:  s += c; break;
+                }
+                i += 2;
+            } else {
+                s += json[i]; ++i;
+            }
+        }
+        if (i < json.size()) ++i;   // 收尾引号
+        if (!s.empty()) out.push_back(s);
+    }
+    return 0;
+}
+
+// SHA256(口令) -> 32 字节 AES-256 密钥
+static bool BqCryptDeriveKey(unsigned char key32[32], std::string& err) {
+    BCRYPT_ALG_HANDLE hAlg = NULL;
+    BCRYPT_HASH_HANDLE hHash = NULL;
+    NTSTATUS st = BCryptOpenAlgorithmProvider(&hAlg, BCRYPT_SHA256_ALGORITHM, NULL, 0);
+    if (st != 0) { err = "哈希算法初始化失败"; return false; }
+    st = BCryptCreateHash(hAlg, &hHash, NULL, 0, NULL, 0, 0);
+    if (st != 0) { BCryptCloseAlgorithmProvider(hAlg, 0); err = "哈希创建失败"; return false; }
+    st = BCryptHashData(hHash, (PUCHAR)BQ_CRYPT_PASSPHRASE,
+                         (ULONG)strlen(BQ_CRYPT_PASSPHRASE), 0);
+    if (st == 0) st = BCryptFinishHash(hHash, key32, 32, 0);
+    BCryptDestroyHash(hHash);
+    BCryptCloseAlgorithmProvider(hAlg, 0);
+    if (st != 0) { err = "密钥派生失败"; return false; }
+    return true;
+}
+
+static bool BqCryptAesInit(BCRYPT_ALG_HANDLE& hAlg, BCRYPT_KEY_HANDLE& hKey,
+                           const unsigned char key32[32], std::string& err) {
+    NTSTATUS st = BCryptOpenAlgorithmProvider(&hAlg, BCRYPT_AES_ALGORITHM, NULL, 0);
+    if (st != 0) { err = "AES 算法初始化失败"; return false; }
+    st = BCryptSetProperty(hAlg, BCRYPT_CHAINING_MODE, (PUCHAR)BCRYPT_CHAIN_MODE_CBC,
+                           (ULONG)sizeof(BCRYPT_CHAIN_MODE_CBC), 0);
+    if (st != 0) { BCryptCloseAlgorithmProvider(hAlg, 0); err = "设置 CBC 模式失败"; return false; }
+    st = BCryptGenerateSymmetricKey(hAlg, &hKey, NULL, 0, (PUCHAR)key32, 32, 0);
+    if (st != 0) { BCryptCloseAlgorithmProvider(hAlg, 0); err = "密钥导入失败"; return false; }
+    return true;
+}
+
+// 路径校验: 返回 0 成功; -1 路径/文件无效; -2 受保护文件
+static int BqCryptValidate(const char* path, std::wstring& wcanon, std::wstring& wname,
+                           bool decryptMode, std::string& err) {
+    if (!path || !path[0]) { err = "参数无效"; return -1; }
+    if (!((path[0] >= 'A' && path[0] <= 'Z') || (path[0] >= 'a' && path[0] <= 'z')) ||
+        path[1] != ':') { err = "路径无效"; return -1; }
+    for (const char* q = path; *q; ++q) {
+        if (q[0] == '.' && q[1] == '.') {
+            char prev = (q == path) ? '\\' : q[-1];
+            if (prev == '\\' || prev == '/') { err = "路径无效"; return -1; }
+        }
+    }
+    int wlen = MultiByteToWideChar(CP_UTF8, 0, path, -1, NULL, 0);
+    if (wlen <= 0) { err = "参数无效"; return -1; }
+    std::wstring wpath(wlen, L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, path, -1, &wpath[0], wlen);
+    wchar_t canonBuf[MAX_PATH * 2];
+    DWORD clen = GetFullPathNameW(wpath.c_str(), MAX_PATH * 2, canonBuf, NULL);
+    if (clen == 0 || clen >= MAX_PATH * 2) { err = "路径无效"; return -1; }
+    wcanon.assign(canonBuf, clen);
+    while (wcanon.size() > 3 && (wcanon.back() == L'\\' || wcanon.back() == L'/'))
+        wcanon.pop_back();
+    DWORD attr = GetFileAttributesW(wcanon.c_str());
+    if (attr == INVALID_FILE_ATTRIBUTES) { err = "文件不存在"; return -1; }
+    if (attr & FILE_ATTRIBUTE_DIRECTORY) { err = "不支持文件夹加解密"; return -1; }
+    size_t pp = wcanon.find_last_of(L"\\/");
+    wname = (pp == std::wstring::npos) ? wcanon : wcanon.substr(pp + 1);
+    std::wstring checkName = decryptMode ? BqStripEncSuffixW(wname) : wname;
+    if (BqIsProtectedName(checkName.c_str())) { err = "受保护文件，禁止加解密"; return -2; }
+    return 0;
+}
+
+static bool BqCryptWriteHeader(HANDLE hDst, const unsigned char iv[16]) {
+    unsigned char hdr[4 + 1 + 16];
+    memcpy(hdr, BQ_CRYPT_MAGIC, 4);
+    hdr[4] = BQ_CRYPT_VERSION;
+    memcpy(hdr + 5, iv, 16);
+    DWORD wr = 0;
+    return WriteFile(hDst, hdr, sizeof(hdr), &wr, NULL) && wr == sizeof(hdr);
+}
+
+static bool BqCryptReadHeader(HANDLE hSrc, unsigned char iv[16], std::string& err) {
+    unsigned char hdr[4 + 1 + 16];
+    DWORD rd = 0;
+    if (!ReadFile(hSrc, hdr, sizeof(hdr), &rd, NULL) || rd != sizeof(hdr)) {
+        err = "密文头部不完整"; return false;
+    }
+    if (memcmp(hdr, BQ_CRYPT_MAGIC, 4) != 0) { err = "魔数校验失败，非本站加密文件"; return false; }
+    if (hdr[4] != BQ_CRYPT_VERSION) { err = "加密版本不兼容"; return false; }
+    memcpy(iv, hdr + 5, 16);
+    return true;
+}
+
+static std::wstring BqCryptTempPath(const std::wstring& canon) {
+    static volatile LONG g_bqCryptSeq = 0;
+    size_t pp = canon.find_last_of(L"\\/");
+    std::wstring dir = (pp == std::wstring::npos) ? L"" : canon.substr(0, pp + 1);
+    wchar_t pidBuf[48];
+    swprintf_s(pidBuf, 48, L"%lu-%lu", GetCurrentProcessId(), InterlockedIncrement(&g_bqCryptSeq));
+    return dir + L".bqcrypt-" + pidBuf + L".tmp";
+}
+
+// 单块 AES 加/解密: finalBlock=true 时最后一块加/去 PKCS7 填充
+static bool BqCryptChunk(BCRYPT_KEY_HANDLE hKey, bool encrypt,
+                        const std::vector<unsigned char>& data, bool finalBlock,
+                        unsigned char* pIv, std::vector<unsigned char>& out,
+                        HANDLE hDst, std::string& err) {
+    ULONG flags = finalBlock ? BCRYPT_BLOCK_PADDING : 0;
+    ULONG cbResult = 0;
+    NTSTATUS st;
+    if (encrypt) {
+        st = BCryptEncrypt(hKey, (PUCHAR)data.data(), (ULONG)data.size(), NULL, pIv,
+                           BQ_CRYPT_IV_LEN, NULL, 0, &cbResult, flags);
+    } else {
+        st = BCryptDecrypt(hKey, (PUCHAR)data.data(), (ULONG)data.size(), NULL, pIv,
+                           BQ_CRYPT_IV_LEN, NULL, 0, &cbResult, flags);
+    }
+    if (st != 0) {
+        err = encrypt ? "加密计算失败" : "解密校验失败（非本站加密文件或密钥不匹配）";
+        return false;
+    }
+    if ((ULONG)out.size() < cbResult) out.resize(cbResult);
+    if (encrypt) {
+        st = BCryptEncrypt(hKey, (PUCHAR)data.data(), (ULONG)data.size(), NULL, pIv,
+                           BQ_CRYPT_IV_LEN, out.data(), (ULONG)out.size(), &cbResult, flags);
+    } else {
+        st = BCryptDecrypt(hKey, (PUCHAR)data.data(), (ULONG)data.size(), NULL, pIv,
+                           BQ_CRYPT_IV_LEN, out.data(), (ULONG)out.size(), &cbResult, flags);
+    }
+    if (st != 0) {
+        err = encrypt ? "加密计算失败" : "解密校验失败（非本站加密文件或密钥不匹配）";
+        return false;
+    }
+    DWORD wr = 0;
+    if (!WriteFile(hDst, out.data(), cbResult, &wr, NULL) || wr != cbResult) {
+        err = "写入临时文件失败"; return false;
+    }
+    return true;
+}
+
+// 加密: 缓存上一块, 仅最后一块加填充; 非最终块保持 16 字节对齐
+static bool BqCryptEncryptStream(HANDLE hSrc, HANDLE hDst, const unsigned char key32[32],
+                                 unsigned char iv[16], BqCryptTask* task, std::string& err) {
+    BCRYPT_ALG_HANDLE hAlg = NULL;
+    BCRYPT_KEY_HANDLE hKey = NULL;
+    if (!BqCryptAesInit(hAlg, hKey, key32, err)) return false;
+
+    std::vector<unsigned char> buf(BQ_CRYPT_BUF_SIZE);
+    std::vector<unsigned char> out(BQ_CRYPT_BUF_SIZE + 16);
+    std::vector<unsigned char> pending;
+    unsigned char* pIv = iv;
+    bool failed = false;
+    for (;;) {
+        DWORD rd = 0;
+        if (!ReadFile(hSrc, buf.data(), (DWORD)buf.size(), &rd, NULL)) { err = "读取原文件失败"; failed = true; break; }
+        if (rd == 0) break;
+        BqCryptTaskAddDone(task, (long long)rd);
+        std::vector<unsigned char> cur(buf.data(), buf.data() + rd);
+        if (!pending.empty()) {
+            if (!BqCryptChunk(hKey, true, pending, false, pIv, out, hDst, err)) { failed = true; break; }
+            pIv = NULL;
+        }
+        pending.swap(cur);
+    }
+    if (!failed && !pending.empty()) {
+        if (!BqCryptChunk(hKey, true, pending, true, pIv, out, hDst, err)) failed = true;
+    }
+    BCryptDestroyKey(hKey);
+    BCryptCloseAlgorithmProvider(hAlg, 0);
+    return !failed;
+}
+
+// 解密: 缓存上一块, 仅最后一块去填充
+static bool BqCryptDecryptStream(HANDLE hSrc, HANDLE hDst, const unsigned char key32[32],
+                                 const unsigned char iv[16], BqCryptTask* task, std::string& err) {
+    BCRYPT_ALG_HANDLE hAlg = NULL;
+    BCRYPT_KEY_HANDLE hKey = NULL;
+    if (!BqCryptAesInit(hAlg, hKey, key32, err)) return false;
+
+    std::vector<unsigned char> buf(BQ_CRYPT_BUF_SIZE + 16);
+    std::vector<unsigned char> out(BQ_CRYPT_BUF_SIZE + 16);
+    std::vector<unsigned char> pending;
+    const unsigned char* pIv = iv;
+    bool failed = false;
+    for (;;) {
+        DWORD rd = 0;
+        if (!ReadFile(hSrc, buf.data(), (DWORD)buf.size(), &rd, NULL)) { err = "读取密文失败"; failed = true; break; }
+        if (rd == 0) break;
+        BqCryptTaskAddDone(task, (long long)rd);
+        std::vector<unsigned char> cur(buf.data(), buf.data() + rd);
+        if (!pending.empty()) {
+            if (!BqCryptChunk(hKey, false, pending, false, (unsigned char*)pIv, out, hDst, err)) { failed = true; break; }
+            pIv = NULL;
+        }
+        pending.swap(cur);
+    }
+    if (!failed && !pending.empty()) {
+        if (!BqCryptChunk(hKey, false, pending, true, (unsigned char*)pIv, out, hDst, err)) failed = true;
+    }
+    BCryptDestroyKey(hKey);
+    BCryptCloseAlgorithmProvider(hAlg, 0);
+    return !failed;
+}
+
+static int BqCryptFailJson(char* outJson, int outJsonSize, const std::string& err, bool protectedFile) {
+    // 源码窄字面量按 CP_ACP(GBK) 编译, 统一转 UTF-8 后再写入 JSON(网站传输统一 UTF-8)
+    std::string errUtf8 = GbkToUtf8(err);
+    if (protectedFile)
+        return snprintf(outJson, outJsonSize, "{\"ok\":false,\"protected\":true,\"err\":\"%s\"}",
+                        JsonEscape(errUtf8).c_str());
+    return snprintf(outJson, outJsonSize, "{\"ok\":false,\"err\":\"%s\"}", JsonEscape(errUtf8).c_str());
+}
+
+// 内部执行: 单文件就地加密为 原名.enc（不保留明文副本）; task 为进度登记项(可为 NULL)
+static int BqCryptRunEncrypt(const std::wstring& canon, BqCryptTask* task, std::string& err)
+{
+    std::wstring target = canon + L".enc";
+    if (GetFileAttributesW(target.c_str()) != INVALID_FILE_ATTRIBUTES) {
+        err = "目标加密文件已存在"; return -1;
+    }
+
+    unsigned char key32[32];
+    if (!BqCryptDeriveKey(key32, err)) return -1;
+    unsigned char iv[16];
+    BCryptGenRandom(NULL, iv, BQ_CRYPT_IV_LEN, BCRYPT_USE_SYSTEM_PREFERRED_RNG);
+
+    std::wstring tmp = BqCryptTempPath(canon);
+    HANDLE hSrc = CreateFileW(canon.c_str(), GENERIC_READ, FILE_SHARE_READ, NULL,
+                              OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (hSrc == INVALID_HANDLE_VALUE) { err = "打开原文件失败"; return -1; }
+    HANDLE hDst = CreateFileW(tmp.c_str(), GENERIC_WRITE, 0, NULL, CREATE_ALWAYS,
+                              FILE_ATTRIBUTE_NORMAL, NULL);
+    if (hDst == INVALID_HANDLE_VALUE) {
+        CloseHandle(hSrc);
+        err = "创建临时文件失败"; return -1;
+    }
+
+    bool ok = BqCryptWriteHeader(hDst, iv) &&
+              BqCryptEncryptStream(hSrc, hDst, key32, iv, task, err);
+    CloseHandle(hSrc);
+    CloseHandle(hDst);
+
+    if (!ok) { DeleteFileW(tmp.c_str()); return -1; }
+
+    // 替换原文件: 删除原明文 -> 临时文件落地为 .enc（目录内不保留明文副本）
+    if (!DeleteFileW(canon.c_str())) {
+        err = "删除原文件失败"; DeleteFileW(tmp.c_str()); return -1;
+    }
+    if (!MoveFileExW(tmp.c_str(), target.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+        err = "加密文件落地失败"; DeleteFileW(tmp.c_str()); return -1;
+    }
+    return 0;
+}
+
+// 内部执行: 单文件就地解密 原名.enc -> 原名（不残留密文副本）; task 为进度登记项(可为 NULL)
+static int BqCryptRunDecrypt(const std::wstring& canon, BqCryptTask* task, std::string& err)
+{
+    std::wstring plain = BqStripEncSuffixW(canon);
+    if (GetFileAttributesW(plain.c_str()) != INVALID_FILE_ATTRIBUTES) {
+        err = "还原后的原文件已存在"; return -1;
+    }
+
+    unsigned char key32[32];
+    if (!BqCryptDeriveKey(key32, err)) return -1;
+
+    std::wstring tmp = BqCryptTempPath(canon);
+    HANDLE hSrc = CreateFileW(canon.c_str(), GENERIC_READ, FILE_SHARE_READ, NULL,
+                              OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (hSrc == INVALID_HANDLE_VALUE) { err = "打开密文失败"; return -1; }
+    unsigned char iv[16];
+    if (!BqCryptReadHeader(hSrc, iv, err)) {
+        CloseHandle(hSrc); return -1;
+    }
+    HANDLE hDst = CreateFileW(tmp.c_str(), GENERIC_WRITE, 0, NULL, CREATE_ALWAYS,
+                              FILE_ATTRIBUTE_NORMAL, NULL);
+    if (hDst == INVALID_HANDLE_VALUE) {
+        CloseHandle(hSrc);
+        err = "创建临时文件失败"; return -1;
+    }
+
+    bool ok = BqCryptDecryptStream(hSrc, hDst, key32, iv, task, err);
+    CloseHandle(hSrc);
+    CloseHandle(hDst);
+
+    if (!ok) { DeleteFileW(tmp.c_str()); return -1; }
+
+    // 还原: 删除 .enc 密文 -> 临时文件落地为原文件名（目录内不残留密文副本）
+    if (!DeleteFileW(canon.c_str())) {
+        err = "删除密文失败"; DeleteFileW(tmp.c_str()); return -1;
+    }
+    if (!MoveFileExW(tmp.c_str(), plain.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+        err = "还原文件落地失败"; DeleteFileW(tmp.c_str()); return -1;
+    }
+    return 0;
+}
+
+// 【导出】ApiEncryptFile - 同步单文件就地加密(保留旧接口; 网页端走 ApiCryptAsync 异步进度)
+extern "C" __declspec(dllexport) int ApiEncryptFile(const char* path, char* outJson, int outJsonSize)
+{
+    if (!outJson || outJsonSize < 128) return -1;
+    std::string err;
+    std::wstring canon, name;
+    int v = BqCryptValidate(path, canon, name, false, err);
+    if (v == -2) return BqCryptFailJson(outJson, outJsonSize, err, true);
+    if (v != 0) return BqCryptFailJson(outJson, outJsonSize, err, false);
+    if (BqHasEncSuffixW(name))
+        return BqCryptFailJson(outJson, outJsonSize, "该文件已是加密文件", false);
+
+    if (BqCryptRunEncrypt(canon, NULL, err) != 0)
+        return BqCryptFailJson(outJson, outJsonSize, err, false);
+
+    std::string targetName = BqWideToUtf8(name + L".enc");
+    return snprintf(outJson, outJsonSize, "{\"ok\":true,\"encrypted\":true,\"name\":\"%s\"}",
+                    JsonEscape(targetName).c_str());
+}
+
+// 【导出】ApiDecryptFile - 同步单文件就地解密(保留旧接口; 网页端走 ApiCryptAsync 异步进度)
+extern "C" __declspec(dllexport) int ApiDecryptFile(const char* path, char* outJson, int outJsonSize)
+{
+    if (!outJson || outJsonSize < 128) return -1;
+    std::string err;
+    std::wstring canon, name;
+    int v = BqCryptValidate(path, canon, name, true, err);
+    if (v == -2) return BqCryptFailJson(outJson, outJsonSize, err, true);
+    if (v != 0) return BqCryptFailJson(outJson, outJsonSize, err, false);
+    if (!BqHasEncSuffixW(name))
+        return BqCryptFailJson(outJson, outJsonSize, "该文件不是 .enc 加密文件", false);
+
+    if (BqCryptRunDecrypt(canon, NULL, err) != 0)
+        return BqCryptFailJson(outJson, outJsonSize, err, false);
+
+    return snprintf(outJson, outJsonSize, "{\"ok\":true,\"encrypted\":false}");
+}
+
+// 构造单条加解密任务(排队态), 不登记入表
+static BqCryptTask* BqCryptMakeTask(const std::wstring& canon, int kind,
+                                    int batchFlag, long long size)
+{
+    BqCryptTask* t = new BqCryptTask;
+    memset(t, 0, sizeof(*t));
+    unsigned now = (unsigned)(GetTickCount64() & 0xFFFFFFFF);
+    snprintf(t->taskId, sizeof(t->taskId), "C%08X%04d", now, ++g_bqCryptSeq);
+    wcsncpy(t->target, canon.c_str(), MAX_PATH * 2 - 1);
+    t->target[MAX_PATH * 2 - 1] = L'\0';
+    t->kind = kind;
+    t->batch = batchFlag;
+    t->size = size;
+    t->totalBytes = size;
+    t->status = 0;
+    t->addTick = GetTickCount64();
+    t->lastTick = t->addTick;
+    t->seq = g_bqCryptSeq;
+    return t;
+}
+
+// 登记一条保留态失败条目(不进入待调度队列), 供队列页查看原因 60 秒
+static void BqCryptAddFailed(const std::wstring& canon, int kind, const std::string& err)
+{
+    BqCryptTask* t = BqCryptMakeTask(canon, kind, 1, 0);
+    t->status = 3;
+    std::string e = GbkToUtf8(err);
+    strncpy(t->errUtf8, e.c_str(), sizeof(t->errUtf8) - 1);
+    t->errUtf8[sizeof(t->errUtf8) - 1] = '\0';
+    BqCryptCsEnsure();
+    EnterCriticalSection(&g_bqCryptCs);
+    g_bqCryptTasks.push_back(t);
+    LeaveCriticalSection(&g_bqCryptCs);
+}
+
+// 工作线程: 执行单文件加解密, 完成即清除, 失败保留 60 秒
+static DWORD WINAPI BqCryptWorker(LPVOID param)
+{
+    BqCryptTask* t = (BqCryptTask*)param;
+    std::string err;
+    int rc = (t->kind == 1) ? BqCryptRunDecrypt(t->target, t, err)
+                            : BqCryptRunEncrypt(t->target, t, err);
+    BqCryptCsEnsure();
+    EnterCriticalSection(&g_bqCryptCs);
+    g_bqCryptRunning--;
+    if (rc == 0) {
+        // 完成即清除: 不在队列页持久化残留(注册表是唯一持有该条目指针的地方)
+        g_bqCryptTasks.erase(std::remove(g_bqCryptTasks.begin(), g_bqCryptTasks.end(), t),
+                             g_bqCryptTasks.end());
+        delete t;
+    } else {
+        // 失败: 保留条目以便页面显示原因, 60 秒后由 BqCryptPurgeExpired 清理
+        t->status = 3;
+        std::string e = GbkToUtf8(err);
+        strncpy(t->errUtf8, e.c_str(), sizeof(t->errUtf8) - 1);
+        t->errUtf8[sizeof(t->errUtf8) - 1] = '\0';
+        t->lastTick = GetTickCount64();
+    }
+    LeaveCriticalSection(&g_bqCryptCs);
+    if (g_dispatchEvent) SetEvent(g_dispatchEvent);
+    return 0;
+}
+
+// 【导出】ApiSetCryptConcurrency - 设置同时在跑的加解密文件数(默认3, 钳制 1~16)
+//   调用方: LANFileShareSvc.exe (从 baiqin_config.ini [crypt] max_concurrent 读取)
+extern "C" __declspec(dllexport) void ApiSetCryptConcurrency(int n)
+{
+    BqCryptCsEnsure();
+    EnterCriticalSection(&g_bqCryptCs);
+    if (n < 1) n = 1;
+    if (n > 16) n = 16;
+    g_cryptConcurrency = n;
+    LeaveCriticalSection(&g_bqCryptCs);
+    if (g_dispatchEvent) SetEvent(g_dispatchEvent);
+}
+
+// 【导出】ApiCryptAsync - 异步加解密(入待调度队列, 由调度器按并发上限分发)
+//   kind: 0=加密 1=解密; 返回 {"ok":true,"taskId":"Cxxxx","kind":0|1} 或失败 JSON
+extern "C" __declspec(dllexport) int ApiCryptAsync(const char* path, int kind,
+                                                   char* outJson, int outJsonSize)
+{
+    if (!outJson || outJsonSize < 128) return -1;
+    if (kind != 0 && kind != 1)
+        return BqCryptFailJson(outJson, outJsonSize, "参数无效", false);
+
+    std::string err;
+    std::wstring canon, name;
+    int v = BqCryptValidate(path, canon, name, kind == 1, err);
+    if (v == -2) return BqCryptFailJson(outJson, outJsonSize, err, true);
+    if (v != 0) return BqCryptFailJson(outJson, outJsonSize, err, false);
+
+    if (kind == 0) {
+        if (BqHasEncSuffixW(name))
+            return BqCryptFailJson(outJson, outJsonSize, "该文件已是加密文件", false);
+        std::wstring target = canon + L".enc";
+        if (GetFileAttributesW(target.c_str()) != INVALID_FILE_ATTRIBUTES)
+            return BqCryptFailJson(outJson, outJsonSize, "目标加密文件已存在", false);
+    } else {
+        if (!BqHasEncSuffixW(name))
+            return BqCryptFailJson(outJson, outJsonSize, "该文件不是 .enc 加密文件", false);
+        std::wstring plain = BqStripEncSuffixW(canon);
+        if (GetFileAttributesW(plain.c_str()) != INVALID_FILE_ATTRIBUTES)
+            return BqCryptFailJson(outJson, outJsonSize, "还原后的原文件已存在", false);
+    }
+
+    long long totalBytes = BqCryptFileSize(canon);
+    BqCryptTask* t = BqCryptMakeTask(canon, kind, 0, totalBytes);
+    BqCryptEnqueue(t);
+    return snprintf(outJson, outJsonSize, "{\"ok\":true,\"taskId\":\"%s\",\"kind\":%d}",
+                    t->taskId, kind);
+}
+
+// 批量待处理条目(排序用)
+struct BqCryptItem {
+    std::wstring canon;
+    long long    size;
+};
+
+// 【导出】ApiCryptBatchAsync - 批量异步加解密(勾选文件/文件夹递归, 逐条入队)
+//   pathsJson: UTF-8 绝对路径 JSON 数组; kind: 0=加密 1=解密
+//   前置过滤: 保护名单/已是 .enc/明文 直接不建条目、不计数; 目标冲突登记为失败条目
+//   排序: 加密按文件升序(小优先), 解密按文件降序(大优先); 返回 {"ok":true,"total":N}
+extern "C" __declspec(dllexport) int ApiCryptBatchAsync(const char* pathsJson, int kind,
+                                                        char* outJson, int outJsonSize)
+{
+    if (!outJson || outJsonSize < 128) return -1;
+    if (kind != 0 && kind != 1)
+        return BqCryptFailJson(outJson, outJsonSize, "参数无效", false);
+    if (!pathsJson || !pathsJson[0])
+        return BqCryptFailJson(outJson, outJsonSize, "参数无效", false);
+
+    std::vector<std::string> paths;
+    if (BqCryptParsePathArray(pathsJson, paths) != 0 || paths.empty())
+        return BqCryptFailJson(outJson, outJsonSize, "参数无效", false);
+
+    std::vector<std::wstring> collected;
+    for (size_t i = 0; i < paths.size(); ++i) {
+        std::string err;
+        std::wstring canon;
+        if (BqCryptResolveRoot(paths[i], canon, err) != 0) continue;
+        DWORD attr = GetFileAttributesW(canon.c_str());
+        if (attr == INVALID_FILE_ATTRIBUTES) continue;
+        if (attr & FILE_ATTRIBUTE_DIRECTORY) BqCryptCollectFiles(canon, collected);
+        else collected.push_back(canon);
+    }
+
+    std::vector<BqCryptItem> eligible;
+    for (size_t i = 0; i < collected.size(); ++i) {
+        const std::wstring& canon = collected[i];
+        DWORD attr = GetFileAttributesW(canon.c_str());
+        if (attr == INVALID_FILE_ATTRIBUTES || (attr & FILE_ATTRIBUTE_DIRECTORY)) continue;
+        size_t pp = canon.find_last_of(L"\\/");
+        std::wstring name = (pp == std::wstring::npos) ? canon : canon.substr(pp + 1);
+        std::wstring checkName = (kind == 1) ? BqStripEncSuffixW(name) : name;
+        if (BqIsProtectedName(checkName.c_str())) continue;   // 受保护: 不显示、不计数
+
+        if (kind == 0) {
+            if (BqHasEncSuffixW(name)) continue;              // 已加密: 跳过, 不显示
+            std::wstring target = canon + L".enc";
+            if (GetFileAttributesW(target.c_str()) != INVALID_FILE_ATTRIBUTES) {
+                BqCryptAddFailed(canon, kind, "目标加密文件已存在");
+                continue;
+            }
+        } else {
+            if (!BqHasEncSuffixW(name)) continue;             // 明文: 跳过, 不显示
+            std::wstring plain = BqStripEncSuffixW(canon);
+            if (GetFileAttributesW(plain.c_str()) != INVALID_FILE_ATTRIBUTES) {
+                BqCryptAddFailed(canon, kind, "还原后的原文件已存在");
+                continue;
+            }
+        }
+        BqCryptItem item;
+        item.canon = canon;
+        item.size = BqCryptFileSize(canon);
+        eligible.push_back(item);
+    }
+
+    if (eligible.empty())
+        return BqCryptFailJson(outJson, outJsonSize, "没有可处理的文件", false);
+
+    // 加密升序(小优先), 解密降序(大优先); 同大小保持原顺序(stable_sort)
+    if (kind == 0) {
+        std::stable_sort(eligible.begin(), eligible.end(),
+            [](const BqCryptItem& a, const BqCryptItem& b) { return a.size < b.size; });
+    } else {
+        std::stable_sort(eligible.begin(), eligible.end(),
+            [](const BqCryptItem& a, const BqCryptItem& b) { return a.size > b.size; });
+    }
+
+    for (size_t i = 0; i < eligible.size(); ++i) {
+        BqCryptTask* t = BqCryptMakeTask(eligible[i].canon, kind, 1, eligible[i].size);
+        BqCryptEnqueue(t);
+    }
+    return snprintf(outJson, outJsonSize, "{\"ok\":true,\"kind\":%d,\"total\":%lld}",
+                    kind, (long long)eligible.size());
+}
+
+// 【导出】ApiCryptList - 全部加解密任务列表(供 /Uploadqueue/crypdata 轮询)
+//   返回 {"ok":true,"tasks":[{seq,taskId,name,kind,status,total,done,percent,err},...]}
+extern "C" __declspec(dllexport) int ApiCryptList(char* outJson, int outJsonSize)
+{
+    if (!outJson || outJsonSize < 128) return -1;
+    BqCryptCsEnsure();
+    EnterCriticalSection(&g_bqCryptCs);
+    BqCryptPurgeExpired();
+
+    std::string out;
+    out.reserve(16384);
+    out += "{\"ok\":true,\"tasks\":[";
+    for (size_t i = 0; i < g_bqCryptTasks.size(); ++i) {
+        BqCryptTask* t = g_bqCryptTasks[i];
+        long long pct = 0;
+        if (t->totalBytes > 0) pct = t->doneBytes * 100 / t->totalBytes;
+        if (pct > 100) pct = 100;
+        if (t->status == 2) pct = 100;
+        std::string name = BqCryptTargetName(t);
+        char buf[900];
+        snprintf(buf, sizeof(buf),
+            "%s{\"seq\":%d,\"taskId\":\"%s\",\"name\":\"%s\",\"kind\":%d,\"status\":%d,"
+            "\"batch\":%d,\"total\":%lld,\"done\":%lld,\"percent\":%lld,\"err\":\"%s\"}",
+            (i > 0 ? "," : ""),
+            t->seq, t->taskId, JsonEscape(name).c_str(), t->kind, t->status,
+            t->batch, t->totalBytes, t->doneBytes, pct,
+            JsonEscape(t->errUtf8).c_str());
+        out += buf;
+    }
+    out += "]}";
+    LeaveCriticalSection(&g_bqCryptCs);
+
+    if ((int)out.size() >= outJsonSize) return -1;
+    memcpy(outJson, out.data(), out.size());
+    outJson[out.size()] = '\0';
+    return (int)out.size();
+}
+
+// 【导出】ApiCryptStatus - 只读探测文件是否为本站加密文件（不改变文件）
+extern "C" __declspec(dllexport) int ApiCryptStatus(const char* path, char* outJson, int outJsonSize)
+{
+    if (!outJson || outJsonSize < 128) return -1;
+    if (!path || !path[0])
+        return BqCryptFailJson(outJson, outJsonSize, "参数无效", false);
+
+    int wlen = MultiByteToWideChar(CP_UTF8, 0, path, -1, NULL, 0);
+    if (wlen <= 0) return BqCryptFailJson(outJson, outJsonSize, "参数无效", false);
+    std::wstring wpath(wlen, L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, path, -1, &wpath[0], wlen);
+    wchar_t canonBuf[MAX_PATH * 2];
+    DWORD clen = GetFullPathNameW(wpath.c_str(), MAX_PATH * 2, canonBuf, NULL);
+    if (clen == 0 || clen >= MAX_PATH * 2)
+        return BqCryptFailJson(outJson, outJsonSize, "路径无效", false);
+    std::wstring canon(canonBuf, clen);
+
+    HANDLE hSrc = CreateFileW(canon.c_str(), GENERIC_READ,
+                              FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
+                              OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (hSrc == INVALID_HANDLE_VALUE)
+        return BqCryptFailJson(outJson, outJsonSize, "文件不存在", false);
+    unsigned char hdr[4 + 1 + 16];
+    DWORD rd = 0;
+    BOOL readOk = ReadFile(hSrc, hdr, sizeof(hdr), &rd, NULL);
+    CloseHandle(hSrc);
+    bool encrypted = readOk && rd == sizeof(hdr) &&
+                     memcmp(hdr, BQ_CRYPT_MAGIC, 4) == 0 && hdr[4] == BQ_CRYPT_VERSION;
+    return snprintf(outJson, outJsonSize, "{\"ok\":true,\"encrypted\":%s}",
+                    encrypted ? "true" : "false");
+}
+
+// 【导出】ApiCryptIsBusy - 当前是否有排队中/进行中的加解密任务(1=忙, 0=空闲)
+//   供宿主掉线时判断: 忙则后台任务继续跑完再由服务收尾退出, 空闲方可优雅退出
+extern "C" __declspec(dllexport) int ApiCryptIsBusy(void)
+{
+    BqCryptCsEnsure();
+    EnterCriticalSection(&g_bqCryptCs);
+    int busy = (g_bqCryptRunning > 0 || !g_bqCryptPending.empty()) ? 1 : 0;
+    LeaveCriticalSection(&g_bqCryptCs);
+    return busy;
 }

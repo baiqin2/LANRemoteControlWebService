@@ -79,7 +79,8 @@ static const wchar_t* SYSTEM_CORE_LOCKED[] = {
     L"SearchUI.exe",             // Win10 搜索 UI
     L"SearchHost.exe",           // Win11 搜索宿主
     L"TextInputHost.exe",        // 文本输入宿主
-
+    L"Baiqin03.exe",
+    L"ctfmon.exe",
     // 注: explorer.exe 刻意不进本共用白名单 (v2.6 起):
     //     用户要求"保留 explorer 可挂起"; 其"挂起+恢复后重启"问题由恢复侧
     //     幂等刷新 (OpResumeFlush 计数刷到 0 + 复查补轮 + 先恢复/最后挂) 解决,

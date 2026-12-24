@@ -1071,6 +1071,49 @@ void baiqin_CopyTextToClipboard() {
         CloseClipboard();
     }
 }
+// ============================================================================
+// 会话弹窗投递 /notify
+//   03 在运行 -> 投 \\.\pipe\Baiqin03Popup, 由 Baiqin03 自己读
+//                BaiqinSessionPopupConfig.ini 画在全屏画面上(避免被全屏置顶盖住)
+//   03 未运行 -> 投 \\.\pipe\BaiqinSessionPopup, 照旧由 BaiqinSessionPopup.exe 显示
+// ============================================================================
+static bool baiqin_ProcessExists(const wchar_t* exeName) {
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snap == INVALID_HANDLE_VALUE) return false;
+    PROCESSENTRY32W pe;
+    ZeroMemory(&pe, sizeof(pe));
+    pe.dwSize = sizeof(pe);
+    bool found = false;
+    if (Process32FirstW(snap, &pe)) {
+        do {
+            if (_wcsicmp(pe.szExeFile, exeName) == 0) { found = true; break; }
+        } while (Process32NextW(snap, &pe));
+    }
+    CloseHandle(snap);
+    return found;
+}
+
+static HANDLE baiqin_OpenPopupPipe(const wchar_t* name, DWORD waitMs) {
+    HANDLE pipe = CreateFileW(name, GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL);
+    if (pipe != INVALID_HANDLE_VALUE) return pipe;
+    if (GetLastError() == ERROR_PIPE_BUSY) {
+        if (WaitNamedPipeW(name, waitMs)) {
+            pipe = CreateFileW(name, GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL);
+            if (pipe != INVALID_HANDLE_VALUE) return pipe;
+        }
+    }
+    return INVALID_HANDLE_VALUE;
+}
+
+static bool baiqin_WritePopupPipe(const wchar_t* name, const std::string& utf8, DWORD waitMs) {
+    HANDLE pipe = baiqin_OpenPopupPipe(name, waitMs);
+    if (pipe == INVALID_HANDLE_VALUE) return false;
+    DWORD wr = 0;
+    BOOL ok = WriteFile(pipe, utf8.c_str(), (DWORD)utf8.size(), &wr, NULL);
+    CloseHandle(pipe);
+    return ok == TRUE;
+}
+
 void baiqin_ShowNotify(const std::string& utf8) {
     std::wstring wide;
     if (!utf8.empty()) {
@@ -1084,11 +1127,25 @@ void baiqin_ShowNotify(const std::string& utf8) {
         int n = WideCharToMultiByte(CP_UTF8, 0, wide.c_str(), -1, NULL, 0, NULL, NULL);
         std::string utf8(n, 0);
         WideCharToMultiByte(CP_UTF8, 0, wide.c_str(), -1, &utf8[0], n, NULL, NULL);
-        HANDLE pipe = CreateFileW(L"\\\\.\\pipe\\BaiqinSessionPopup", GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL);
-        if (pipe != INVALID_HANDLE_VALUE) {
-            DWORD wr = 0;
-            WriteFile(pipe, utf8.c_str(), (DWORD)utf8.size(), &wr, NULL);
-            CloseHandle(pipe);
+
+        // 1) 03 在运行: 管道能连上就是最硬的证据, 由 03 自己渲染
+        if (baiqin_WritePopupPipe(L"\\\\.\\pipe\\Baiqin03Popup", utf8, 150)) {
+            BqLog_Write("弹窗通知投递: Baiqin03(内嵌弹窗)");
+            return;
+        }
+        // 2) 03 进程在但管道未就绪(刚启动): 短暂重试, 避免误投到被盖住的弹窗
+        if (baiqin_ProcessExists(L"Baiqin03.exe")) {
+            Sleep(80);
+            if (baiqin_WritePopupPipe(L"\\\\.\\pipe\\Baiqin03Popup", utf8, 250)) {
+                BqLog_Write("弹窗通知投递: Baiqin03(内嵌弹窗, 重试命中)");
+                return;
+            }
+        }
+        // 3) 03 未运行: 原有链路, BaiqinSessionPopup.exe 照旧置顶显示
+        if (baiqin_WritePopupPipe(L"\\\\.\\pipe\\BaiqinSessionPopup", utf8, 300)) {
+            BqLog_Write("弹窗通知投递: BaiqinSessionPopup(独立弹窗)");
+        } else {
+            BqLog_Write("弹窗通知投递失败: 无接收端(03 未运行且弹窗进程未就绪)");
         }
     }).detach();
 }

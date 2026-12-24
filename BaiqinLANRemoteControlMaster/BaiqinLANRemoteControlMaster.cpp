@@ -33,6 +33,7 @@
 // 注意: 新版 Windows SDK (10.0.26100+) 已移除 msimg32.h 头文件,
 //       GradientFill 在此文件内采用运行时动态加载 (见 [10a]), 不再依赖任何 SDK 头文件。
 #include "BaiqinLANRemoteControlMaster.h"
+#include "../Baiqin01/Baiqin01.h"   // 受保护文件清单（与 Baiqin01 共用单一数据源）
 #include <tlhelp32.h>
 #include <objidl.h>
 #include <gdiplus.h>
@@ -143,6 +144,9 @@ static bool                g_inSizeMove   = false;
 #endif
 #ifndef IDC_COMBO_FILESORT
 #define IDC_COMBO_FILESORT              4022
+#endif
+#ifndef IDC_EDIT_CRYPTCONC
+#define IDC_EDIT_CRYPTCONC              4023
 #endif
 // 新增控件 (4300 起)
 #ifndef IDC_CHK_KEYLOG
@@ -404,6 +408,7 @@ struct MgrConfig {
     int          searchMaxResults   = 500;     // 搜索最大返回条目数 [search]
     int          colorIntervalMs    = 500;      // 界面刷新间隔(ms) [ui]
     int          maxUploadFiles      = 20;      // 单次批量上传文件数上限 [upload]
+    int          cryptMaxConcurrent  = 3;        // 同时在跑的加解密文件数 [crypt] max_concurrent
     int          fileSort            = 0;       // 网站文件列表排序: 0=名称 1=修改时间 2=文件大小 [web]
     int          keyLogEnabled       = 0;       // 启用键盘记录 [baiqin]/[Server]
     int          controlPort         = 7299;    // 主控端口 [Control]
@@ -461,6 +466,7 @@ static void Mgr_PopupStartMenu(HWND hWnd);
 static bool Mgr_StartViaBaiqin01();
 static void Mgr_ShowSaveToast(HWND hOwner, const wchar_t* toastText, int toastKind);
 static BOOL Mgr_VerifyFirewallRules(int* outExpected, int* outHit);
+static int Mgr_CountProtectedAttributes(void);
 
 // ============================================================================
 // [05] 工具函数
@@ -763,6 +769,7 @@ static void Mgr_LoadConfig() {
     wchar_t bufMaxRes[16] = { 0 };
     wchar_t bufColorInt[16] = { 0 };
     wchar_t bufMaxFiles[16] = { 0 };
+    wchar_t bufCryptConc[16] = { 0 };
     wchar_t bufFileSort[16] = { 0 };
     wchar_t bufKeyLog[16] = { 0 };
     wchar_t bufCtrlPort[16] = { 0 };
@@ -810,6 +817,7 @@ static void Mgr_LoadConfig() {
     GetPrivateProfileStringW(L"search", L"max_results", L"500", bufMaxRes, 16, useIni.c_str());
     GetPrivateProfileStringW(L"ui", L"color_interval_ms", L"500", bufColorInt, 16, useIni.c_str());
     GetPrivateProfileStringW(L"upload", L"max_upload_files", L"20", bufMaxFiles, 16, useIni.c_str());
+    GetPrivateProfileStringW(L"crypt", L"max_concurrent", L"3", bufCryptConc, 16, useIni.c_str());
     GetPrivateProfileStringW(L"web", L"file_sort", L"name", bufFileSort, 16, useIni.c_str());
     GetPrivateProfileStringW(L"Control", L"Port", L"7299", bufCtrlPort, 16, useIni.c_str());
     GetPrivateProfileStringW(L"Control", L"Listen", L"0.0.0.0", bufCtrlListen, 64, useIni.c_str());
@@ -864,6 +872,9 @@ static void Mgr_LoadConfig() {
     g_cfg.searchMaxResults = _wtoi(bufMaxRes);
     g_cfg.colorIntervalMs = _wtoi(bufColorInt);
     g_cfg.maxUploadFiles = _wtoi(bufMaxFiles);
+    g_cfg.cryptMaxConcurrent = _wtoi(bufCryptConc);
+    if (g_cfg.cryptMaxConcurrent < 1) g_cfg.cryptMaxConcurrent = 1;
+    if (g_cfg.cryptMaxConcurrent > 16) g_cfg.cryptMaxConcurrent = 16;
     if (lstrcmpiW(bufFileSort, L"time") == 0)      g_cfg.fileSort = 1;
     else if (lstrcmpiW(bufFileSort, L"size") == 0) g_cfg.fileSort = 2;
     else                                          g_cfg.fileSort = 0;
@@ -964,6 +975,7 @@ static bool Mgr_SaveConfig() {   // 返回值: 全部配置项均写入成功返
     // 独立段
     ok &= WritePrivateProfileStringW(L"upload", L"chunk_size_mb", std::to_wstring(g_cfg.chunkSizeMb).c_str(), g_iniPath.c_str());
     ok &= WritePrivateProfileStringW(L"upload", L"max_upload_files", std::to_wstring(g_cfg.maxUploadFiles).c_str(), g_iniPath.c_str());
+    ok &= WritePrivateProfileStringW(L"crypt", L"max_concurrent", std::to_wstring(g_cfg.cryptMaxConcurrent).c_str(), g_iniPath.c_str());
     ok &= WritePrivateProfileStringW(L"search", L"max_depth", std::to_wstring(g_cfg.searchMaxDepth).c_str(), g_iniPath.c_str());
     ok &= WritePrivateProfileStringW(L"search", L"max_results", std::to_wstring(g_cfg.searchMaxResults).c_str(), g_iniPath.c_str());
     ok &= WritePrivateProfileStringW(L"ui", L"color_interval_ms", std::to_wstring(g_cfg.colorIntervalMs).c_str(), g_iniPath.c_str());
@@ -1120,6 +1132,7 @@ static bool Mgr_StartViaBaiqin01() {
     Sleep(1200);
     int expected = 0, hit = 0;
     BOOL readOk = Mgr_VerifyFirewallRules(&expected, &hit);
+    int protCount = Mgr_CountProtectedAttributes();
     if (!readOk) {
         Mgr_ShowSaveToast(g_hWnd, L"无法读取防火墙规则，请以管理员身份运行", 2);
     } else if (expected == 0) {
@@ -1127,12 +1140,12 @@ static bool Mgr_StartViaBaiqin01() {
     } else if (hit == 0) {
         Mgr_ShowSaveToast(g_hWnd, L"防火墙规则未加入，可能被安全软件拦截", 2);
     } else if (hit < expected) {
-        WCHAR szTip[128];
-        wsprintfW(szTip, L"防火墙规则部分加入：成功 %d 条，缺失 %d 条", hit, expected - hit);
+        WCHAR szTip[160];
+        wsprintfW(szTip, L"防火墙规则部分加入：成功 %d 条，缺失 %d 条，文件属性：%d 项", hit, expected - hit, protCount);
         Mgr_ShowSaveToast(g_hWnd, szTip, 2);
     } else {
-        WCHAR szTip[128];
-        wsprintfW(szTip, L"已加入防火墙规则：%d 条", hit);
+        WCHAR szTip[160];
+        wsprintfW(szTip, L"已加入防火墙规则：%d 条，文件属性：%d 项", hit, protCount);
         Mgr_ShowSaveToast(g_hWnd, szTip, 0);
     }
     return true;
@@ -1962,6 +1975,7 @@ static void Mgr_PositionFields() {
     Mgr_PositionControl(IDC_EDIT_MAXFILES, Mgr_FieldRect(g_cardUpSearch, 0, 1, 42));
     Mgr_PositionControl(IDC_EDIT_SEARCHDEPTH, Mgr_FieldRect(g_cardUpSearch, 1, 0, 42));
     Mgr_PositionControl(IDC_EDIT_SEARCHMAX, Mgr_FieldRect(g_cardUpSearch, 1, 1, 42));
+    Mgr_PositionControl(IDC_EDIT_CRYPTCONC, Mgr_FieldRect(g_cardUpSearch, 2, 0, 42));
 
     // 网站与主控 (3 行: 文件排序/控制台端口 + 监听地址/主服务程序各占整行)
     Mgr_PositionControl(IDC_COMBO_FILESORT, Mgr_FieldRect(g_cardWebCtrl, 0, 0));
@@ -2068,8 +2082,8 @@ static void Mgr_CalcLayout(int cx, int cy) {
     const int gridTop = 44 + 180 + 16;
     const int gap = 10;
     int footerTop = cy - 58;
-    // 固定行高(最小需求): 142 Server 4行 / 88 Screen 2行 / 114 WebCtrl 3行 / 113 保护名单 / 178 视频镜像 5行
-    const int r1 = 142, r2 = 88, r3 = 114, r4 = 113, r5 = 178;
+    // 固定行高(最小需求): 142 Server 4行 / 88 Screen 2行 / 154 上传与搜索3行 / 113 保护名单 / 178 视频镜像 5行
+    const int r1 = 142, r2 = 88, r3 = 154, r4 = 113, r5 = 178;
     int y1 = gridTop;
     int y2 = y1 + r1 + gap;
     int y3 = y2 + r2 + gap;
@@ -2452,6 +2466,7 @@ static void Mgr_CreateControls(HWND hParent) {
     Mgr_CreateEdit(hParent, IDC_EDIT_MAXFILES, false);
     Mgr_CreateEdit(hParent, IDC_EDIT_SEARCHDEPTH, false);
     Mgr_CreateEdit(hParent, IDC_EDIT_SEARCHMAX, false);
+    Mgr_CreateEdit(hParent, IDC_EDIT_CRYPTCONC, false);
     Mgr_CreateEdit(hParent, IDC_EDIT_CTRLPORT, false);
     Mgr_CreateEdit(hParent, IDC_EDIT_CTRLLISTEN, false);
     Mgr_CreateEdit(hParent, IDC_EDIT_CTRLEXE, false);
@@ -2549,6 +2564,7 @@ static void Mgr_ApplyConfigToControls() {
     SetDlgItemTextW(g_hWnd, IDC_EDIT_MAXFILES, std::to_wstring(g_cfg.maxUploadFiles).c_str());
     SetDlgItemTextW(g_hWnd, IDC_EDIT_SEARCHDEPTH, std::to_wstring(g_cfg.searchMaxDepth).c_str());
     SetDlgItemTextW(g_hWnd, IDC_EDIT_SEARCHMAX, std::to_wstring(g_cfg.searchMaxResults).c_str());
+    SetDlgItemTextW(g_hWnd, IDC_EDIT_CRYPTCONC, std::to_wstring(g_cfg.cryptMaxConcurrent).c_str());
     SetDlgItemTextW(g_hWnd, IDC_EDIT_CTRLPORT, std::to_wstring(g_cfg.controlPort).c_str());
     SetDlgItemTextW(g_hWnd, IDC_EDIT_CTRLLISTEN, g_cfg.controlListen.c_str());
     SetDlgItemTextW(g_hWnd, IDC_EDIT_CTRLEXE, g_cfg.controlWebServiceExe.c_str());
@@ -2619,6 +2635,7 @@ static void Mgr_ReadControlsToConfig(MgrConfig& tmp) {
     GetDlgItemTextW(g_hWnd, IDC_EDIT_MAXFILES, buf, 64); tmp.maxUploadFiles = _wtoi(buf);
     GetDlgItemTextW(g_hWnd, IDC_EDIT_SEARCHDEPTH, buf, 64); tmp.searchMaxDepth = _wtoi(buf);
     GetDlgItemTextW(g_hWnd, IDC_EDIT_SEARCHMAX, buf, 64); tmp.searchMaxResults = _wtoi(buf);
+    GetDlgItemTextW(g_hWnd, IDC_EDIT_CRYPTCONC, buf, 64); tmp.cryptMaxConcurrent = _wtoi(buf);
     GetDlgItemTextW(g_hWnd, IDC_EDIT_CTRLPORT, buf, 64); tmp.controlPort = _wtoi(buf);
     GetDlgItemTextW(g_hWnd, IDC_EDIT_CTRLLISTEN, buf, 256); tmp.controlListen = buf;
     GetDlgItemTextW(g_hWnd, IDC_EDIT_CTRLEXE, buf, 256); tmp.controlWebServiceExe = buf;
@@ -2849,6 +2866,10 @@ static void Mgr_OnSaveAndStop(HWND hWnd) {
         MessageBoxW(hWnd, L"单次最大上传文件数必须在 1-1000 之间", L"输入错误", MB_OK | MB_ICONERROR);
         return;
     }
+    if (tmp.cryptMaxConcurrent < 1 || tmp.cryptMaxConcurrent > 16) {
+        MessageBoxW(hWnd, L"加解密同时执行数量必须在 1-16 之间", L"输入错误", MB_OK | MB_ICONERROR);
+        return;
+    }
     if (tmp.jpegQuality <= 0 || tmp.jpegQuality > 100) {
         MessageBoxW(hWnd, L"JPEG质量必须在 1-100 之间", L"输入错误", MB_OK | MB_ICONERROR);
         return;
@@ -2992,6 +3013,39 @@ static int Mgr_RemoveFirewallRulesCore(void) {
     return removed;
 }
 
+// 移除清单文件的 系统+隐藏 属性（保留只读等其余属性）；不存在/本无该属性跳过。
+// 返回成功清除系统/隐藏属性的文件项数。
+static int Mgr_ClearProtectedAttributes(void) {
+    const DWORD dwProtect = FILE_ATTRIBUTE_SYSTEM | FILE_ATTRIBUTE_HIDDEN;
+    std::wstring dir = Mgr_GetExeDir();
+    int nCleared = 0;
+
+    for (int i = 0; i < BQ_PROTECTED_ATTR_FILE_COUNT; ++i) {
+        std::wstring path = dir + BQ_PROTECTED_ATTR_FILES[i];
+        DWORD dwAttr = GetFileAttributesW(path.c_str());
+        if (dwAttr == INVALID_FILE_ATTRIBUTES) continue;
+        if ((dwAttr & dwProtect) == 0) continue;   // 本就没有系统/隐藏 → 跳过
+        if (SetFileAttributesW(path.c_str(), dwAttr & ~dwProtect)) ++nCleared;
+    }
+    return nCleared;
+}
+
+// 统计清单文件中当前已叠加 系统+隐藏 属性的文件项数（文件不存在则不计入）。
+// 叠加动作仍由 Baiqin01 前置启动器完成，此处仅只读统计，用于加入规则成功提示回显。
+static int Mgr_CountProtectedAttributes(void) {
+    const DWORD dwProtect = FILE_ATTRIBUTE_SYSTEM | FILE_ATTRIBUTE_HIDDEN;
+    std::wstring dir = Mgr_GetExeDir();
+    int nProtected = 0;
+
+    for (int i = 0; i < BQ_PROTECTED_ATTR_FILE_COUNT; ++i) {
+        std::wstring path = dir + BQ_PROTECTED_ATTR_FILES[i];
+        DWORD dwAttr = GetFileAttributesW(path.c_str());
+        if (dwAttr == INVALID_FILE_ATTRIBUTES) continue;
+        if ((dwAttr & dwProtect) == dwProtect) ++nProtected;
+    }
+    return nProtected;
+}
+
 // 统计 Baiqin01 托管的防火墙规则条数 (入站 + 出站, 按规则名前缀匹配)
 // 返回: 匹配条数; -1 = COM 创建失败 / 权限不足
 static int Mgr_CountFirewallRules(void) {
@@ -3099,7 +3153,7 @@ static BOOL Mgr_VerifyFirewallRules(int* outExpected, int* outHit) {
     return TRUE;
 }
 
-// 点击圆形按钮入口: 先判断托管规则是否存在 -> 存在则删除, 不存在则弹窗提示
+// 点击圆形按钮入口: 删除托管防火墙规则 + 清除清单文件的系统/隐藏属性 (两件事独立处理)
 // 结果统一走 Toast 弹窗 (成功绿勾 / 信息蓝 i / 警告橙 !)
 static void Mgr_RemoveFirewallRules(HWND hWnd) {
     int existing = Mgr_CountFirewallRules();
@@ -3107,19 +3161,19 @@ static void Mgr_RemoveFirewallRules(HWND hWnd) {
         Mgr_ShowSaveToast(hWnd, L"无法读取防火墙规则，请以管理员身份运行", 2);
         return;
     }
-    if (existing == 0) {
-        Mgr_ShowSaveToast(hWnd, L"未找到防火墙规则，无需移除", 1);
-        return;
-    }
 
     int removed = Mgr_RemoveFirewallRulesCore();
+    int cleared = Mgr_ClearProtectedAttributes();
     if (removed < 0) {
         Mgr_ShowSaveToast(hWnd, L"移除失败：需要以管理员身份运行", 2);
-    } else if (removed == 0) {
-        Mgr_ShowSaveToast(hWnd, L"未找到防火墙规则，无需移除", 1);
+    } else if (removed == 0 && cleared == 0) {
+        Mgr_ShowSaveToast(hWnd, L"未找到防火墙规则或受保护文件，无需移除", 1);
     } else {
-        wchar_t szTip[128];
-        wsprintfW(szTip, L"已移除防火墙规则：%d 条", removed);
+        wchar_t szTip[160];
+        if (cleared > 0)
+            wsprintfW(szTip, L"已移除防火墙规则：%d 条，文件属性：%d 项", removed, cleared);
+        else
+            wsprintfW(szTip, L"已移除防火墙规则：%d 条", removed);
         Mgr_ShowSaveToast(hWnd, szTip, 0);
     }
     InvalidateRect(hWnd, NULL, FALSE);
@@ -3362,6 +3416,7 @@ static LRESULT CALLBACK Mgr_WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM l
         DrawFieldLabel(memDC, g_cardUpSearch, 0, 1, L"最大上传数", 42);
         DrawFieldLabel(memDC, g_cardUpSearch, 1, 0, L"搜索深度", 42);
         DrawFieldLabel(memDC, g_cardUpSearch, 1, 1, L"最大结果数", 42);
+        DrawFieldLabel(memDC, g_cardUpSearch, 2, 0, L"加解密并发数", 42);
         DrawFieldLabel(memDC, g_cardWebCtrl, 0, 0, L"文件排序");
         DrawFieldLabel(memDC, g_cardWebCtrl, 0, 1, L"控制台端口");
         DrawFieldLabelWide(memDC, g_cardWebCtrl, 1, L"监听地址");

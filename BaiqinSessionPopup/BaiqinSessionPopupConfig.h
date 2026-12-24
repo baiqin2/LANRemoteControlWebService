@@ -16,6 +16,7 @@
 #define BAIQIN_POPUP_H                  200
 #define BAIQIN_POPUP_DISPLAY_MS         5000        // 显示时长
 #define BAIQIN_POPUP_FADE_STEP          15          // 淡出步长
+#define BAIQIN_POPUP_CLOSE_BTN_SIZE     26          // 气泡左上角关闭按钮直径(像素)
 
 // ---- 宿主进程守护配置 ----
 #define BAIQIN_HOST_PROCESS_NAME        L"LANRemoteControlWebService.exe"

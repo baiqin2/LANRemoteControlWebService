@@ -4,6 +4,7 @@
 #define WIN32_LEAN_AND_MEAN
 #define _CRT_SECURE_NO_WARNINGS
 #include <windows.h>
+#include <windowsx.h>
 #include <tlhelp32.h>
 #include <objidl.h>
 #include <gdiplus.h>
@@ -31,6 +32,7 @@ static UINT g_k04Frame = 0, g_k04Count = 0;
 static UINT g_k05Frame = 0, g_k05Count = 0;
 static std::vector<UINT> g_k04Delays, g_k05Delays;
 static HANDLE g_hAppMutex = NULL;
+static bool g_closeHover = false;
 
 // ---- 运行时配置 (从INI读取，缺失则用默认值) ----
 static std::wstring g_cfgFontName = BAIQIN_DEFAULT_FONT_NAME;
@@ -86,7 +88,7 @@ static bool g_needScroll = false;         // 当前消息是否需要滚动
 // ============================================================================
 // 宿主进程检测与守护
 // ============================================================================
-static bool IsHostProcessRunning() {
+static bool IsProcessRunningNamed(const wchar_t* exeName) {
     HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
     if (snap == INVALID_HANDLE_VALUE) return false;
 
@@ -94,7 +96,7 @@ static bool IsHostProcessRunning() {
     bool found = false;
     if (Process32FirstW(snap, &pe)) {
         do {
-            if (_wcsicmp(pe.szExeFile, BAIQIN_HOST_PROCESS_NAME) == 0) {
+            if (_wcsicmp(pe.szExeFile, exeName) == 0) {
                 found = true;
                 break;
             }
@@ -102,6 +104,30 @@ static bool IsHostProcessRunning() {
     }
     CloseHandle(snap);
     return found;
+}
+
+static bool IsHostProcessRunning() {
+    return IsProcessRunningNamed(BAIQIN_HOST_PROCESS_NAME);
+}
+
+// ---- 全屏客户端在运行: 把消息交给它自己渲染, 本进程不弹窗(避免置顶层级冲突) ----
+static bool IsBaiqin03Running() {
+    return IsProcessRunningNamed(L"Baiqin03.exe");
+}
+
+static bool ForwardToBaiqin03(const char* utf8, DWORD len) {
+    const wchar_t* kPipe = L"\\\\.\\pipe\\Baiqin03Popup";
+    HANDLE pipe = CreateFileW(kPipe, GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL);
+    if (pipe == INVALID_HANDLE_VALUE && GetLastError() == ERROR_PIPE_BUSY) {
+        if (WaitNamedPipeW(kPipe, 150))
+            pipe = CreateFileW(kPipe, GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL);
+    }
+    if (pipe == INVALID_HANDLE_VALUE) return false;
+
+    DWORD wr = 0;
+    BOOL ok = WriteFile(pipe, utf8, len, &wr, NULL);
+    CloseHandle(pipe);
+    return ok == TRUE;
 }
 
 static void HostWatchThread() {
@@ -290,6 +316,25 @@ static void LoadGifs() {
     LoadGifAnimated(g_k05, g_k05Count, g_k05Delays);
 }
 
+// 气泡右上角的关闭按钮: 右边缘对齐 k05 气泡右边缘, 上沿探出气泡顶部
+static Gdiplus::Rect PopupCloseBtnRect() {
+    int x = g_cfgK05X + g_cfgK05W - BAIQIN_POPUP_CLOSE_BTN_SIZE;
+    int y = g_cfgK05Y - BAIQIN_POPUP_CLOSE_BTN_SIZE / 2;
+    return Gdiplus::Rect(x, y, BAIQIN_POPUP_CLOSE_BTN_SIZE, BAIQIN_POPUP_CLOSE_BTN_SIZE);
+}
+
+static bool PtInPopupCloseBtn(int x, int y) {
+    Gdiplus::Rect rc = PopupCloseBtnRect();
+    return x >= rc.X && x < rc.X + rc.Width && y >= rc.Y && y < rc.Y + rc.Height;
+}
+
+static void ClosePopupWindow(HWND h) {
+    ShowWindow(h, SW_HIDE);   // 只隐藏窗口, 不退出进程
+    g_fading = false;
+    g_fade = 255;
+    g_closeHover = false;
+}
+
 static void RenderPopup() {
     HDC screen = GetDC(NULL);
     RECT rc; GetClientRect(g_hPopup, &rc);
@@ -365,6 +410,25 @@ static void RenderPopup() {
             g.DrawString(g_popupText.c_str(), -1, &gdiFont, layoutRect, &centerFormat, &brush);
         }
     }
+    // 气泡左上角 ❌ 关闭按钮(每帧重绘, 避免被 GIF 动画覆盖)
+    {
+        Gdiplus::Rect rc = PopupCloseBtnRect();
+        Gdiplus::Color bg = g_closeHover
+            ? Gdiplus::Color(255, 255, 96, 96)
+            : Gdiplus::Color(255, 219, 55, 55);
+        Gdiplus::SolidBrush bgBrush(bg);
+        g.FillEllipse(&bgBrush, (Gdiplus::REAL)rc.X, (Gdiplus::REAL)rc.Y,
+                      (Gdiplus::REAL)rc.Width, (Gdiplus::REAL)rc.Height);
+        Gdiplus::Pen border(Gdiplus::Color(255, 150, 24, 24), 1.5f);
+        g.DrawEllipse(&border, (Gdiplus::REAL)rc.X, (Gdiplus::REAL)rc.Y,
+                      (Gdiplus::REAL)rc.Width, (Gdiplus::REAL)rc.Height);
+        Gdiplus::Pen xPen(Gdiplus::Color(255, 255, 255, 255), 3.0f);
+        int pad = 7;
+        g.DrawLine(&xPen, (Gdiplus::REAL)(rc.X + pad), (Gdiplus::REAL)(rc.Y + pad),
+                   (Gdiplus::REAL)(rc.X + rc.Width - pad), (Gdiplus::REAL)(rc.Y + rc.Height - pad));
+        g.DrawLine(&xPen, (Gdiplus::REAL)(rc.X + rc.Width - pad), (Gdiplus::REAL)(rc.Y + pad),
+                   (Gdiplus::REAL)(rc.X + pad), (Gdiplus::REAL)(rc.Y + rc.Height - pad));
+    }
     POINT ptSrc = {0,0}; SIZE sz = {W, H}; POINT ptDst;
     RECT wr; GetWindowRect(g_hPopup, &wr);
     ptDst.x = wr.left; ptDst.y = wr.top;
@@ -404,9 +468,35 @@ static LRESULT CALLBACK PopupWndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         }
         return 0;
     case WM_CLOSE:
-        ShowWindow(h, SW_HIDE);  // 只隐藏窗口, 不退出进程
+        ClosePopupWindow(h);
         return 0;
-    case WM_NCHITTEST: return HTCAPTION;  // 整个窗口可拖拽
+    case WM_NCHITTEST: {
+        POINT pt = { GET_X_LPARAM(l), GET_Y_LPARAM(l) };
+        ScreenToClient(h, &pt);
+        return PtInPopupCloseBtn(pt.x, pt.y) ? HTCLIENT : HTCAPTION;
+    }
+    case WM_LBUTTONDOWN: {
+        POINT pt = { GET_X_LPARAM(l), GET_Y_LPARAM(l) };
+        if (PtInPopupCloseBtn(pt.x, pt.y)) ClosePopupWindow(h);
+        return 0;
+    }
+    case WM_MOUSEMOVE: {
+        POINT pt = { GET_X_LPARAM(l), GET_Y_LPARAM(l) };
+        bool hov = PtInPopupCloseBtn(pt.x, pt.y);
+        if (hov != g_closeHover) {
+            g_closeHover = hov;
+            if (IsWindowVisible(h)) RenderPopup();
+        }
+        return 0;
+    }
+    case WM_SETCURSOR: {
+        POINT pt; GetCursorPos(&pt); ScreenToClient(h, &pt);
+        if (PtInPopupCloseBtn(pt.x, pt.y)) {
+            SetCursor(LoadCursorW(NULL, IDC_HAND));
+            return TRUE;
+        }
+        break;
+    }
     case WM_DESTROY: KillTimer(h, 1); KillTimer(h, 2); KillTimer(h, TIMER_ANIM); return 0;
     }
     return DefWindowProc(h, m, w, l);
@@ -415,6 +505,7 @@ static LRESULT CALLBACK PopupWndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
 static void ShowPopup(const std::wstring& text) {
     g_popupText = text;
     g_fading = false; g_fade = 255;
+    g_closeHover = false;
     g_k04Frame = 0; g_k05Frame = 0;
     // 重置跑马灯位置：从右边边界处开始
     g_scrollX = (Gdiplus::REAL)g_cfgScrollRight;
@@ -426,7 +517,7 @@ static void ShowPopup(const std::wstring& text) {
         wc.lpszClassName = L"BaiqinPopupCls";
         RegisterClassExW(&wc);
         int sx = GetSystemMetrics(SM_CXSCREEN), sy = GetSystemMetrics(SM_CYSCREEN);
-        g_hPopup = CreateWindowExW(WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_APPWINDOW,
+        g_hPopup = CreateWindowExW(WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
             L"BaiqinPopupCls", L"通知", WS_POPUP,
             (sx - BAIQIN_POPUP_W) / 2, (sy - BAIQIN_POPUP_H) / 2,
             BAIQIN_POPUP_W, BAIQIN_POPUP_H,
@@ -457,6 +548,12 @@ static void PipeServer() {
             DWORD rd = 0;
             if (ReadFile(pipe, buf, sizeof(buf)-1, &rd, NULL) && rd > 0) {
                 buf[rd] = 0;
+                // 03 在运行: 转发给 03 自己画, 本进程不弹窗(否则窗口会被全屏置顶盖住)
+                if (IsBaiqin03Running() && ForwardToBaiqin03(buf, rd)) {
+                    DisconnectNamedPipe(pipe);
+                    CloseHandle(pipe);
+                    continue;
+                }
                 int wlen = MultiByteToWideChar(CP_UTF8, 0, buf, (int)rd, NULL, 0);
                 std::wstring* pw = new std::wstring(wlen, 0);
                 MultiByteToWideChar(CP_UTF8, 0, buf, (int)rd, &(*pw)[0], wlen);
