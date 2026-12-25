@@ -2443,8 +2443,14 @@ static std::vector<BqCryptTask*>  g_bqCryptPending;  // 待调度队列
 static int                        g_bqCryptRunning = 0;
 static int                        g_bqCryptSeq = 0;
 static int                        g_cryptConcurrency = 3;
+static int                        g_cryptPolicy = 0;   // 落地策略: 0=strict 严格(不留副本) 1=fallback 降级(允许残留并告警)
 static HANDLE                     g_dispatchEvent = NULL;
 static HANDLE                     g_dispatchThread = NULL;
+
+// 加解密单文件落地结果返回码
+#define BQ_CRYPT_OK      0   // 完全成功
+#define BQ_CRYPT_PARTIAL 1   // 产物已落地, 原文件/密文残留(警告, 非纯失败)
+#define BQ_CRYPT_FAIL   (-1) // 失败
 
 static void BqCryptCsEnsure() {
     if (!g_bqCryptCsInit) { InitializeCriticalSection(&g_bqCryptCs); g_bqCryptCsInit = true; }
@@ -2462,7 +2468,7 @@ static void BqCryptPurgeExpired() {
     ULONGLONG now = GetTickCount64();
     for (size_t i = 0; i < g_bqCryptTasks.size(); ) {
         int st = g_bqCryptTasks[i]->status;
-        if ((st == 3 || st == 4) && now - g_bqCryptTasks[i]->lastTick > 60000ULL) {
+        if ((st == 3 || st == 4 || st == 5) && now - g_bqCryptTasks[i]->lastTick > 60000ULL) {
             delete g_bqCryptTasks[i];
             g_bqCryptTasks.erase(g_bqCryptTasks.begin() + i);
         } else {
@@ -2839,28 +2845,38 @@ static int BqCryptFailJson(char* outJson, int outJsonSize, const std::string& er
     return snprintf(outJson, outJsonSize, "{\"ok\":false,\"err\":\"%s\"}", JsonEscape(errUtf8).c_str());
 }
 
+// 删除加解密原文件/密文: 先清只读/系统/隐藏属性, 再退避重试(3次, 间隔150ms), 覆盖杀软/索引短暂占用
+static bool BqDeleteCryptTargetRetry(const std::wstring& path) {
+    BqMakeDeletableW(path);
+    for (int i = 0; i < 3; ++i) {
+        if (DeleteFileW(path.c_str())) return true;
+        if (i < 2) Sleep(150);
+    }
+    return false;
+}
+
 // 内部执行: 单文件就地加密为 原名.enc（不保留明文副本）; task 为进度登记项(可为 NULL)
 static int BqCryptRunEncrypt(const std::wstring& canon, BqCryptTask* task, std::string& err)
 {
     std::wstring target = canon + L".enc";
     if (GetFileAttributesW(target.c_str()) != INVALID_FILE_ATTRIBUTES) {
-        err = "目标加密文件已存在"; return -1;
+        err = "目标加密文件已存在"; return BQ_CRYPT_FAIL;
     }
 
     unsigned char key32[32];
-    if (!BqCryptDeriveKey(key32, err)) return -1;
+    if (!BqCryptDeriveKey(key32, err)) return BQ_CRYPT_FAIL;
     unsigned char iv[16];
     BCryptGenRandom(NULL, iv, BQ_CRYPT_IV_LEN, BCRYPT_USE_SYSTEM_PREFERRED_RNG);
 
     std::wstring tmp = BqCryptTempPath(canon);
     HANDLE hSrc = CreateFileW(canon.c_str(), GENERIC_READ, FILE_SHARE_READ, NULL,
                               OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
-    if (hSrc == INVALID_HANDLE_VALUE) { err = "打开原文件失败"; return -1; }
+    if (hSrc == INVALID_HANDLE_VALUE) { err = "打开原文件失败"; return BQ_CRYPT_FAIL; }
     HANDLE hDst = CreateFileW(tmp.c_str(), GENERIC_WRITE, 0, NULL, CREATE_ALWAYS,
                               FILE_ATTRIBUTE_NORMAL, NULL);
     if (hDst == INVALID_HANDLE_VALUE) {
         CloseHandle(hSrc);
-        err = "创建临时文件失败"; return -1;
+        err = "创建临时文件失败"; return BQ_CRYPT_FAIL;
     }
 
     bool ok = BqCryptWriteHeader(hDst, iv) &&
@@ -2868,16 +2884,28 @@ static int BqCryptRunEncrypt(const std::wstring& canon, BqCryptTask* task, std::
     CloseHandle(hSrc);
     CloseHandle(hDst);
 
-    if (!ok) { DeleteFileW(tmp.c_str()); return -1; }
+    if (!ok) { DeleteFileW(tmp.c_str()); return BQ_CRYPT_FAIL; }
 
-    // 替换原文件: 删除原明文 -> 临时文件落地为 .enc（目录内不保留明文副本）
-    if (!DeleteFileW(canon.c_str())) {
-        err = "删除原文件失败"; DeleteFileW(tmp.c_str()); return -1;
+    // 删除原明文(清属性+重试); 成功则临时文件落地为 .enc
+    if (BqDeleteCryptTargetRetry(canon)) {
+        if (!MoveFileExW(tmp.c_str(), target.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+            err = "加密文件落地失败"; DeleteFileW(tmp.c_str()); return BQ_CRYPT_FAIL;
+        }
+        return BQ_CRYPT_OK;
+    }
+
+    // 原明文删除失败: 严格模式回滚不留副本; 降级模式先保证密文落地, 残留明文记部分完成
+    if (g_cryptPolicy == 0) {
+        err = "删除原文件失败"; DeleteFileW(tmp.c_str()); return BQ_CRYPT_FAIL;
     }
     if (!MoveFileExW(tmp.c_str(), target.c_str(), MOVEFILE_REPLACE_EXISTING)) {
-        err = "加密文件落地失败"; DeleteFileW(tmp.c_str()); return -1;
+        err = "加密文件落地失败"; DeleteFileW(tmp.c_str()); return BQ_CRYPT_FAIL;
     }
-    return 0;
+    if (GetFileAttributesW(canon.c_str()) != INVALID_FILE_ATTRIBUTES) {
+        err = "密文已生成，明文副本残留，需人工清理";
+        return BQ_CRYPT_PARTIAL;
+    }
+    return BQ_CRYPT_OK;
 }
 
 // 内部执行: 单文件就地解密 原名.enc -> 原名（不残留密文副本）; task 为进度登记项(可为 NULL)
@@ -2885,41 +2913,53 @@ static int BqCryptRunDecrypt(const std::wstring& canon, BqCryptTask* task, std::
 {
     std::wstring plain = BqStripEncSuffixW(canon);
     if (GetFileAttributesW(plain.c_str()) != INVALID_FILE_ATTRIBUTES) {
-        err = "还原后的原文件已存在"; return -1;
+        err = "还原后的原文件已存在"; return BQ_CRYPT_FAIL;
     }
 
     unsigned char key32[32];
-    if (!BqCryptDeriveKey(key32, err)) return -1;
+    if (!BqCryptDeriveKey(key32, err)) return BQ_CRYPT_FAIL;
 
     std::wstring tmp = BqCryptTempPath(canon);
     HANDLE hSrc = CreateFileW(canon.c_str(), GENERIC_READ, FILE_SHARE_READ, NULL,
                               OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
-    if (hSrc == INVALID_HANDLE_VALUE) { err = "打开密文失败"; return -1; }
+    if (hSrc == INVALID_HANDLE_VALUE) { err = "打开密文失败"; return BQ_CRYPT_FAIL; }
     unsigned char iv[16];
     if (!BqCryptReadHeader(hSrc, iv, err)) {
-        CloseHandle(hSrc); return -1;
+        CloseHandle(hSrc); return BQ_CRYPT_FAIL;
     }
     HANDLE hDst = CreateFileW(tmp.c_str(), GENERIC_WRITE, 0, NULL, CREATE_ALWAYS,
                               FILE_ATTRIBUTE_NORMAL, NULL);
     if (hDst == INVALID_HANDLE_VALUE) {
         CloseHandle(hSrc);
-        err = "创建临时文件失败"; return -1;
+        err = "创建临时文件失败"; return BQ_CRYPT_FAIL;
     }
 
     bool ok = BqCryptDecryptStream(hSrc, hDst, key32, iv, task, err);
     CloseHandle(hSrc);
     CloseHandle(hDst);
 
-    if (!ok) { DeleteFileW(tmp.c_str()); return -1; }
+    if (!ok) { DeleteFileW(tmp.c_str()); return BQ_CRYPT_FAIL; }
 
-    // 还原: 删除 .enc 密文 -> 临时文件落地为原文件名（目录内不残留密文副本）
-    if (!DeleteFileW(canon.c_str())) {
-        err = "删除密文失败"; DeleteFileW(tmp.c_str()); return -1;
+    // 删除 .enc 密文(清属性+重试); 成功则临时文件落地为原文件名
+    if (BqDeleteCryptTargetRetry(canon)) {
+        if (!MoveFileExW(tmp.c_str(), plain.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+            err = "还原文件落地失败"; DeleteFileW(tmp.c_str()); return BQ_CRYPT_FAIL;
+        }
+        return BQ_CRYPT_OK;
+    }
+
+    // 密文删除失败: 严格模式回滚不留副本; 降级模式先保证明文落地, 残留密文记部分完成
+    if (g_cryptPolicy == 0) {
+        err = "删除密文失败"; DeleteFileW(tmp.c_str()); return BQ_CRYPT_FAIL;
     }
     if (!MoveFileExW(tmp.c_str(), plain.c_str(), MOVEFILE_REPLACE_EXISTING)) {
-        err = "还原文件落地失败"; DeleteFileW(tmp.c_str()); return -1;
+        err = "还原文件落地失败"; DeleteFileW(tmp.c_str()); return BQ_CRYPT_FAIL;
     }
-    return 0;
+    if (GetFileAttributesW(canon.c_str()) != INVALID_FILE_ATTRIBUTES) {
+        err = "明文已还原，密文副本残留，需人工清理";
+        return BQ_CRYPT_PARTIAL;
+    }
+    return BQ_CRYPT_OK;
 }
 
 // 【导出】ApiEncryptFile - 同步单文件就地加密(保留旧接口; 网页端走 ApiCryptAsync 异步进度)
@@ -2934,7 +2974,7 @@ extern "C" __declspec(dllexport) int ApiEncryptFile(const char* path, char* outJ
     if (BqHasEncSuffixW(name))
         return BqCryptFailJson(outJson, outJsonSize, "该文件已是加密文件", false);
 
-    if (BqCryptRunEncrypt(canon, NULL, err) != 0)
+    if (BqCryptRunEncrypt(canon, NULL, err) == BQ_CRYPT_FAIL)
         return BqCryptFailJson(outJson, outJsonSize, err, false);
 
     std::string targetName = BqWideToUtf8(name + L".enc");
@@ -2954,7 +2994,7 @@ extern "C" __declspec(dllexport) int ApiDecryptFile(const char* path, char* outJ
     if (!BqHasEncSuffixW(name))
         return BqCryptFailJson(outJson, outJsonSize, "该文件不是 .enc 加密文件", false);
 
-    if (BqCryptRunDecrypt(canon, NULL, err) != 0)
+    if (BqCryptRunDecrypt(canon, NULL, err) == BQ_CRYPT_FAIL)
         return BqCryptFailJson(outJson, outJsonSize, err, false);
 
     return snprintf(outJson, outJsonSize, "{\"ok\":true,\"encrypted\":false}");
@@ -3005,14 +3045,14 @@ static DWORD WINAPI BqCryptWorker(LPVOID param)
     BqCryptCsEnsure();
     EnterCriticalSection(&g_bqCryptCs);
     g_bqCryptRunning--;
-    if (rc == 0) {
+    if (rc == BQ_CRYPT_OK) {
         // 完成即清除: 不在队列页持久化残留(注册表是唯一持有该条目指针的地方)
         g_bqCryptTasks.erase(std::remove(g_bqCryptTasks.begin(), g_bqCryptTasks.end(), t),
                              g_bqCryptTasks.end());
         delete t;
     } else {
-        // 失败: 保留条目以便页面显示原因, 60 秒后由 BqCryptPurgeExpired 清理
-        t->status = 3;
+        // 失败(3)/部分完成(5): 保留条目以便页面显示原因, 60 秒后由 BqCryptPurgeExpired 清理
+        t->status = (rc == BQ_CRYPT_PARTIAL) ? 5 : 3;
         std::string e = GbkToUtf8(err);
         strncpy(t->errUtf8, e.c_str(), sizeof(t->errUtf8) - 1);
         t->errUtf8[sizeof(t->errUtf8) - 1] = '\0';
@@ -3034,6 +3074,16 @@ extern "C" __declspec(dllexport) void ApiSetCryptConcurrency(int n)
     g_cryptConcurrency = n;
     LeaveCriticalSection(&g_bqCryptCs);
     if (g_dispatchEvent) SetEvent(g_dispatchEvent);
+}
+
+// 【导出】ApiSetCryptPolicy - 设置落地策略: 0=strict 严格(不留副本) 1=fallback 降级(允许残留并告警)
+//   调用方: LANFileShareSvc.exe (从 baiqin_config.ini [crypt] fallback_policy 读取)
+extern "C" __declspec(dllexport) void ApiSetCryptPolicy(int policy)
+{
+    BqCryptCsEnsure();
+    EnterCriticalSection(&g_bqCryptCs);
+    g_cryptPolicy = (policy == 1) ? 1 : 0;
+    LeaveCriticalSection(&g_bqCryptCs);
 }
 
 // 【导出】ApiCryptAsync - 异步加解密(入待调度队列, 由调度器按并发上限分发)

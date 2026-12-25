@@ -148,6 +148,9 @@ static bool                g_inSizeMove   = false;
 #ifndef IDC_EDIT_CRYPTCONC
 #define IDC_EDIT_CRYPTCONC              4023
 #endif
+#ifndef IDC_COMBO_CRYPPOLICY
+#define IDC_COMBO_CRYPPOLICY            4024
+#endif
 // 新增控件 (4300 起)
 #ifndef IDC_CHK_KEYLOG
 #define IDC_CHK_KEYLOG                  4301
@@ -409,6 +412,7 @@ struct MgrConfig {
     int          colorIntervalMs    = 500;      // 界面刷新间隔(ms) [ui]
     int          maxUploadFiles      = 20;      // 单次批量上传文件数上限 [upload]
     int          cryptMaxConcurrent  = 3;        // 同时在跑的加解密文件数 [crypt] max_concurrent
+    int          cryptPolicy         = 0;        // 加解密落地策略: 0=strict 严格 1=fallback 降级 [crypt] fallback_policy
     int          fileSort            = 0;       // 网站文件列表排序: 0=名称 1=修改时间 2=文件大小 [web]
     int          keyLogEnabled       = 0;       // 启用键盘记录 [baiqin]/[Server]
     int          controlPort         = 7299;    // 主控端口 [Control]
@@ -770,6 +774,7 @@ static void Mgr_LoadConfig() {
     wchar_t bufColorInt[16] = { 0 };
     wchar_t bufMaxFiles[16] = { 0 };
     wchar_t bufCryptConc[16] = { 0 };
+    wchar_t bufCryPolicy[16] = { 0 };
     wchar_t bufFileSort[16] = { 0 };
     wchar_t bufKeyLog[16] = { 0 };
     wchar_t bufCtrlPort[16] = { 0 };
@@ -818,6 +823,7 @@ static void Mgr_LoadConfig() {
     GetPrivateProfileStringW(L"ui", L"color_interval_ms", L"500", bufColorInt, 16, useIni.c_str());
     GetPrivateProfileStringW(L"upload", L"max_upload_files", L"20", bufMaxFiles, 16, useIni.c_str());
     GetPrivateProfileStringW(L"crypt", L"max_concurrent", L"3", bufCryptConc, 16, useIni.c_str());
+    GetPrivateProfileStringW(L"crypt", L"fallback_policy", L"strict", bufCryPolicy, 16, useIni.c_str());
     GetPrivateProfileStringW(L"web", L"file_sort", L"name", bufFileSort, 16, useIni.c_str());
     GetPrivateProfileStringW(L"Control", L"Port", L"7299", bufCtrlPort, 16, useIni.c_str());
     GetPrivateProfileStringW(L"Control", L"Listen", L"0.0.0.0", bufCtrlListen, 64, useIni.c_str());
@@ -875,6 +881,7 @@ static void Mgr_LoadConfig() {
     g_cfg.cryptMaxConcurrent = _wtoi(bufCryptConc);
     if (g_cfg.cryptMaxConcurrent < 1) g_cfg.cryptMaxConcurrent = 1;
     if (g_cfg.cryptMaxConcurrent > 16) g_cfg.cryptMaxConcurrent = 16;
+    g_cfg.cryptPolicy = (lstrcmpiW(bufCryPolicy, L"fallback") == 0) ? 1 : 0;
     if (lstrcmpiW(bufFileSort, L"time") == 0)      g_cfg.fileSort = 1;
     else if (lstrcmpiW(bufFileSort, L"size") == 0) g_cfg.fileSort = 2;
     else                                          g_cfg.fileSort = 0;
@@ -976,6 +983,8 @@ static bool Mgr_SaveConfig() {   // 返回值: 全部配置项均写入成功返
     ok &= WritePrivateProfileStringW(L"upload", L"chunk_size_mb", std::to_wstring(g_cfg.chunkSizeMb).c_str(), g_iniPath.c_str());
     ok &= WritePrivateProfileStringW(L"upload", L"max_upload_files", std::to_wstring(g_cfg.maxUploadFiles).c_str(), g_iniPath.c_str());
     ok &= WritePrivateProfileStringW(L"crypt", L"max_concurrent", std::to_wstring(g_cfg.cryptMaxConcurrent).c_str(), g_iniPath.c_str());
+    ok &= WritePrivateProfileStringW(L"crypt", L"fallback_policy",
+        g_cfg.cryptPolicy == 1 ? L"fallback" : L"strict", g_iniPath.c_str());
     ok &= WritePrivateProfileStringW(L"search", L"max_depth", std::to_wstring(g_cfg.searchMaxDepth).c_str(), g_iniPath.c_str());
     ok &= WritePrivateProfileStringW(L"search", L"max_results", std::to_wstring(g_cfg.searchMaxResults).c_str(), g_iniPath.c_str());
     ok &= WritePrivateProfileStringW(L"ui", L"color_interval_ms", std::to_wstring(g_cfg.colorIntervalMs).c_str(), g_iniPath.c_str());
@@ -1976,6 +1985,7 @@ static void Mgr_PositionFields() {
     Mgr_PositionControl(IDC_EDIT_SEARCHDEPTH, Mgr_FieldRect(g_cardUpSearch, 1, 0, 42));
     Mgr_PositionControl(IDC_EDIT_SEARCHMAX, Mgr_FieldRect(g_cardUpSearch, 1, 1, 42));
     Mgr_PositionControl(IDC_EDIT_CRYPTCONC, Mgr_FieldRect(g_cardUpSearch, 2, 0, 42));
+    Mgr_PositionControl(IDC_COMBO_CRYPPOLICY, Mgr_FieldRect(g_cardUpSearch, 2, 1, 42));
 
     // 网站与主控 (3 行: 文件排序/控制台端口 + 监听地址/主服务程序各占整行)
     Mgr_PositionControl(IDC_COMBO_FILESORT, Mgr_FieldRect(g_cardWebCtrl, 0, 0));
@@ -2511,6 +2521,10 @@ static void Mgr_CreateControls(HWND hParent) {
     SendMessageW(hSort, CB_ADDSTRING, 0, (LPARAM)L"修改时间");
     SendMessageW(hSort, CB_ADDSTRING, 0, (LPARAM)L"文件大小");
 
+    HWND hCryPolicy = Mgr_CreateCombo(hParent, IDC_COMBO_CRYPPOLICY);
+    SendMessageW(hCryPolicy, CB_ADDSTRING, 0, (LPARAM)L"严格");
+    SendMessageW(hCryPolicy, CB_ADDSTRING, 0, (LPARAM)L"降级");
+
     HWND hStopMode = Mgr_CreateCombo(hParent, IDC_COMBO_STOPMODE);
     SendMessageW(hStopMode, CB_ADDSTRING, 0, (LPARAM)L"仅停止WebService");
     SendMessageW(hStopMode, CB_ADDSTRING, 0, (LPARAM)L"连带停止M2");
@@ -2598,6 +2612,7 @@ static void Mgr_ApplyConfigToControls() {
     SetDlgItemTextW(g_hWnd, IDC_EDIT_WATCHDOG, std::to_wstring(g_cfg.watchdogMinutes).c_str());
 
     SendDlgItemMessageW(g_hWnd, IDC_COMBO_FILESORT, CB_SETCURSEL, (WPARAM)g_cfg.fileSort, 0);
+    SendDlgItemMessageW(g_hWnd, IDC_COMBO_CRYPPOLICY, CB_SETCURSEL, (WPARAM)g_cfg.cryptPolicy, 0);
     SendDlgItemMessageW(g_hWnd, IDC_COMBO_STOPMODE, CB_SETCURSEL, (WPARAM)g_cfg.stopWithMaster2, 0);
     SendDlgItemMessageW(g_hWnd, IDC_COMBO_VIDEOMODE, CB_SETCURSEL, (WPARAM)g_cfg.videoMode, 0);
     SendDlgItemMessageW(g_hWnd, IDC_COMBO_COVERMON, CB_SETCURSEL,
@@ -2679,6 +2694,8 @@ static void Mgr_ReadControlsToConfig(MgrConfig& tmp) {
 
     int sel = (int)SendDlgItemMessageW(g_hWnd, IDC_COMBO_FILESORT, CB_GETCURSEL, 0, 0);
     tmp.fileSort = (sel < 0) ? 0 : sel;
+    int selCryPol = (int)SendDlgItemMessageW(g_hWnd, IDC_COMBO_CRYPPOLICY, CB_GETCURSEL, 0, 0);
+    tmp.cryptPolicy = (selCryPol == 1) ? 1 : 0;
     int selStop = (int)SendDlgItemMessageW(g_hWnd, IDC_COMBO_STOPMODE, CB_GETCURSEL, 0, 0);
     if (selStop == 0 || selStop == 1) tmp.stopWithMaster2 = selStop;
     int selMode = (int)SendDlgItemMessageW(g_hWnd, IDC_COMBO_VIDEOMODE, CB_GETCURSEL, 0, 0);
@@ -3417,6 +3434,7 @@ static LRESULT CALLBACK Mgr_WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM l
         DrawFieldLabel(memDC, g_cardUpSearch, 1, 0, L"搜索深度", 42);
         DrawFieldLabel(memDC, g_cardUpSearch, 1, 1, L"最大结果数", 42);
         DrawFieldLabel(memDC, g_cardUpSearch, 2, 0, L"加解密并发数", 42);
+        DrawFieldLabel(memDC, g_cardUpSearch, 2, 1, L"落地策略", 42);
         DrawFieldLabel(memDC, g_cardWebCtrl, 0, 0, L"文件排序");
         DrawFieldLabel(memDC, g_cardWebCtrl, 0, 1, L"控制台端口");
         DrawFieldLabelWide(memDC, g_cardWebCtrl, 1, L"监听地址");
@@ -3452,6 +3470,13 @@ static LRESULT CALLBACK Mgr_WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM l
                 POINT tl = { cr.left, cr.top }; ScreenToClient(g_hWnd, &tl);
                 RECT face = { tl.x, tl.y, tl.x + (cr.right - cr.left), tl.y + (cr.bottom - cr.top) };
                 DrawComboFace(memDC, face, IDC_COMBO_FILESORT);
+            }
+            HWND hCryPol = GetDlgItem(g_hWnd, IDC_COMBO_CRYPPOLICY);
+            if (hCryPol) {
+                RECT cr; GetWindowRect(hCryPol, &cr);
+                POINT tl = { cr.left, cr.top }; ScreenToClient(g_hWnd, &tl);
+                RECT face = { tl.x, tl.y, tl.x + (cr.right - cr.left), tl.y + (cr.bottom - cr.top) };
+                DrawComboFace(memDC, face, IDC_COMBO_CRYPPOLICY);
             }
             HWND hVideoMode = GetDlgItem(g_hWnd, IDC_COMBO_VIDEOMODE);
             if (hVideoMode) {
@@ -3619,9 +3644,10 @@ static LRESULT CALLBACK Mgr_WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM l
         SetFocus(hWnd);
         // 自绘下拉框: 命中即弹出菜单 (combo 本体隐藏, 交互走这里)
         {
-            const int comboIds[4] = { IDC_COMBO_STOPMODE, IDC_COMBO_FILESORT,
-                                      IDC_COMBO_VIDEOMODE, IDC_COMBO_COVERMON };
-            for (int i = 0; i < 2; ++i) {
+            const int comboIds[5] = { IDC_COMBO_STOPMODE, IDC_COMBO_FILESORT,
+                                      IDC_COMBO_VIDEOMODE, IDC_COMBO_COVERMON,
+                                      IDC_COMBO_CRYPPOLICY };
+            for (int i = 0; i < (int)(sizeof(comboIds)/sizeof(comboIds[0])); ++i) {
                 HWND hC = GetDlgItem(g_hWnd, comboIds[i]);
                 if (!hC) continue;
                 RECT cr; GetWindowRect(hC, &cr);

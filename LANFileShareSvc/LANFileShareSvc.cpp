@@ -101,6 +101,7 @@ struct ServerConfig {
     int  search_max_depth;       // 搜索最大递归深度, 默认10
     int  search_max_results;     // 搜索最大返回条目数, 默认500
     int  crypt_max_concurrent;   // 同时在跑的加解密文件数, 默认3, 范围1~16
+    int  crypt_policy;           // 加解密落地策略: 0=strict 严格 1=fallback 降级 [crypt] fallback_policy
 };
 
 // 获取 exe 所在目录
@@ -178,6 +179,10 @@ static void EnsureConfigKeys() {
             WritePrivateProfileStringW(L"ui", L"color_interval_ms", L"500", g_iniPathW);
         if (GetPrivateProfileIntW(L"crypt", L"max_concurrent", -1, g_iniPathW) == -1)
             WritePrivateProfileStringW(L"crypt", L"max_concurrent", L"3", g_iniPathW);
+        {   wchar_t polDef[16] = { 0 };
+            GetPrivateProfileStringW(L"crypt", L"fallback_policy", L"", polDef, 16, g_iniPathW);
+            if (polDef[0] == L'\0') WritePrivateProfileStringW(L"crypt", L"fallback_policy", L"strict", g_iniPathW);
+        }
     } else {
         if (GetPrivateProfileIntA("baiqin", "FileSharePort", -1, g_iniPathA) == -1)
             WritePrivateProfileStringA("baiqin", "FileSharePort", "7283", g_iniPathA);
@@ -195,6 +200,10 @@ static void EnsureConfigKeys() {
             WritePrivateProfileStringA("ui", "color_interval_ms", "500", g_iniPathA);
         if (GetPrivateProfileIntA("crypt", "max_concurrent", -1, g_iniPathA) == -1)
             WritePrivateProfileStringA("crypt", "max_concurrent", "3", g_iniPathA);
+        {   char polDef[16] = { 0 };
+            GetPrivateProfileStringA("crypt", "fallback_policy", "", polDef, 16, g_iniPathA);
+            if (polDef[0] == '\0') WritePrivateProfileStringA("crypt", "fallback_policy", "strict", g_iniPathA);
+        }
     }
 }
 
@@ -214,6 +223,7 @@ static void LoadConfig(ServerConfig& cfg) {
     cfg.search_max_depth = 10;
     cfg.search_max_results = 500;
     cfg.crypt_max_concurrent = 3;
+    cfg.crypt_policy = 0;
     cfg.temp_upload_dir[0] = '\0';
 
     // 定位 baiqin_config.ini
@@ -244,6 +254,11 @@ static void LoadConfig(ServerConfig& cfg) {
         }
         cfg.search_max_results = GetPrivateProfileIntW(L"search", L"max_results", 500, g_iniPathW);
         cfg.crypt_max_concurrent = GetPrivateProfileIntW(L"crypt", L"max_concurrent", 3, g_iniPathW);
+        {   // [crypt] fallback_policy: strict=0 严格 / fallback=1 降级 (未知回退严格)
+            wchar_t bufPol[16] = { 0 };
+            GetPrivateProfileStringW(L"crypt", L"fallback_policy", L"strict", bufPol, 16, g_iniPathW);
+            cfg.crypt_policy = (_wcsicmp(bufPol, L"fallback") == 0) ? 1 : 0;
+        }
         GetIniStrW2A(L"baiqin", L"IP", L"0.0.0.0", cfg.ip, 64, g_iniPathW);
         GetIniStrW2A(L"upload", L"temp_upload_dir", L"", cfg.temp_upload_dir, 260, g_iniPathW);
     } else {
@@ -261,6 +276,11 @@ static void LoadConfig(ServerConfig& cfg) {
         }
         cfg.search_max_results = GetPrivateProfileIntA("search", "max_results", 500, g_iniPathA);
         cfg.crypt_max_concurrent = GetPrivateProfileIntA("crypt", "max_concurrent", 3, g_iniPathA);
+        {   // [crypt] fallback_policy: strict=0 严格 / fallback=1 降级 (未知回退严格)
+            char bufPol[16] = { 0 };
+            GetPrivateProfileStringA("crypt", "fallback_policy", "strict", bufPol, 16, g_iniPathA);
+            cfg.crypt_policy = (_stricmp(bufPol, "fallback") == 0) ? 1 : 0;
+        }
         GetPrivateProfileStringA("baiqin", "IP", "0.0.0.0", cfg.ip, 64, g_iniPathA);
         GetPrivateProfileStringA("upload", "temp_upload_dir", "", cfg.temp_upload_dir, 260, g_iniPathA);
     }
@@ -277,6 +297,7 @@ static void LoadConfig(ServerConfig& cfg) {
     if (cfg.search_max_results > 1000) cfg.search_max_results = 1000;
     if (cfg.crypt_max_concurrent < 1) cfg.crypt_max_concurrent = 1;
     if (cfg.crypt_max_concurrent > 16) cfg.crypt_max_concurrent = 16;
+    if (cfg.crypt_policy < 0 || cfg.crypt_policy > 1) cfg.crypt_policy = 0;
 
     // 临时分片目录: 未配置则默认 exe目录\temp_upload
     if (cfg.temp_upload_dir[0] == '\0') {
@@ -460,6 +481,7 @@ typedef int (*PFN_ApiCryptIsBusy)(void);
 // ---- 新增: 分片上传三个导出函数指针 ----
 typedef void (*PFN_ApiSetUploadLimit)(int maxFiles);
 typedef void (*PFN_ApiSetCryptConcurrency)(int n);
+typedef void (*PFN_ApiSetCryptPolicy)(int policy);
 typedef int (*PFN_ApiUploadInit)(const char* dirPath, const char* fileName,
                                  long long fileSize, int chunkSize,
                                  const char* tempDir,
@@ -509,6 +531,7 @@ static PFN_ApiCryptIsBusy  g_fnCryptBusy   = NULL;
 // ---- 新增: 分片上传函数指针对象 ----
 static PFN_ApiSetUploadLimit g_fnSetUploadLimit = NULL;
 static PFN_ApiSetCryptConcurrency g_fnSetCryptConcurrency = NULL;
+static PFN_ApiSetCryptPolicy      g_fnSetCryptPolicy = NULL;
 static PFN_ApiUploadInit   g_fnUploadInit  = NULL;
 static PFN_ApiUploadChunk  g_fnUploadChunk = NULL;
 static PFN_ApiUploadMerge  g_fnUploadMerge = NULL;
@@ -543,6 +566,7 @@ static bool LoadDlls() {
     g_fnUploadInit  = (PFN_ApiUploadInit) GetProcAddress(g_hFileApi, "ApiUploadInit");
     g_fnSetUploadLimit = (PFN_ApiSetUploadLimit)GetProcAddress(g_hFileApi, "ApiSetUploadLimit");
     g_fnSetCryptConcurrency = (PFN_ApiSetCryptConcurrency)GetProcAddress(g_hFileApi, "ApiSetCryptConcurrency");
+    g_fnSetCryptPolicy = (PFN_ApiSetCryptPolicy)GetProcAddress(g_hFileApi, "ApiSetCryptPolicy");
     g_fnUploadChunk = (PFN_ApiUploadChunk)GetProcAddress(g_hFileApi, "ApiUploadChunk");
     g_fnUploadMerge = (PFN_ApiUploadMerge)GetProcAddress(g_hFileApi, "ApiUploadMerge");
 
@@ -606,6 +630,7 @@ static void UnloadDlls() {
     g_fnUploadMerge = NULL;
     g_fnSetUploadLimit = NULL;
     g_fnSetCryptConcurrency = NULL;
+    g_fnSetCryptPolicy = NULL;
     g_fnCryptBusy = NULL;
     if (g_hUploadQueue) { FreeLibrary(g_hUploadQueue); g_hUploadQueue = NULL; }
     g_fnUqPage = NULL;
@@ -1745,6 +1770,9 @@ int main() {
     }
     if (g_fnSetCryptConcurrency) {
         g_fnSetCryptConcurrency(g_config.crypt_max_concurrent);
+    }
+    if (g_fnSetCryptPolicy) {
+        g_fnSetCryptPolicy(g_config.crypt_policy);
     }
     if (g_fnSetUploadLimit) {
         g_fnSetUploadLimit(g_config.max_upload_files);
