@@ -256,6 +256,7 @@ static const wchar_t* WP_EXE_NAME       = L"LANRemoteWallpaperServer.exe";     /
 static const wchar_t* PM_EXE_NAME       = L"BaiqinProcessManagement.exe";   // 进程管理后台服务
 static const wchar_t* MASTER2_EXIT_EVENT = L"Global\\BaiqinLANRemoteControlMaster2_ExitEvent"; // Master2 优雅退出事件(连带停止时置位)
 static const wchar_t* BAIQIN01_EXE_NAME = L"Baiqin01.exe";   // 启动来源 B: 由 Baiqin01 关闭防火墙并延迟 1.43 秒后拉起主服务
+static const wchar_t* ABOUT_EXE_NAME    = L"BaiqinAboutLanRcWebSvc.exe";  // "关于"弹窗独立程序
 static const wchar_t* INI_FILENAME     = L"baiqin_config.ini";
 static const wchar_t* WINDOW_CLASS     = L"BaiqinLANRemoteControlMasterWnd";
 static const UINT     TIMER_STATUS     = 1001;
@@ -337,6 +338,7 @@ static UIControl g_btnStop = {};
 static UIControl g_btnStopArrow = {};   // 停止按钮右侧 ▼ 箭头(展开停止方式选择)
 static UIControl g_btnSave = {};
 static UIControl g_btnFwClean = {};     // 底部条圆形按钮: 移除 Baiqin01 托管添加的全部防火墙规则
+static UIControl g_btnAbout = {};       // 底部条圆形 ⓘ 按钮: 打开"关于"弹窗
 static UIControl g_capMin = {};         // 标题栏最小化按钮
 static UIControl g_capMax = {};         // 标题栏最大化/还原按钮
 static UIControl g_capClose = {};       // 标题栏关闭按钮
@@ -384,6 +386,7 @@ static HFONT g_hFontTitleBar = NULL; // 标题栏标题
 static HFONT g_hFontStatus = NULL;   // 状态文字
 static HFONT g_hFontBtn = NULL;      // 按钮文字
 static HFONT g_hFontHint = NULL;     // 底部提示
+static HFONT g_hFontAbout = NULL;    // 底部圆形"关于"按钮 ⓘ 图标(大号)
 static HBRUSH g_hBrushInput = NULL;  // 输入框背景画刷
 
 // ============================================================================
@@ -1099,6 +1102,32 @@ static bool Mgr_StartMainService() {
     }
 }
 
+// 打开"关于"弹窗: 拉起同目录独立程序 BaiqinAboutLanRcWebSvc.exe, 窗口可见、不等待退出
+static void Mgr_ShowAbout() {
+    std::wstring exePath = Mgr_GetExeDir() + ABOUT_EXE_NAME;
+    if (GetFileAttributesW(exePath.c_str()) == INVALID_FILE_ATTRIBUTES) {
+        MessageBoxW(g_hWnd, L"同目录未找到关于程序 BaiqinAboutLanRcWebSvc.exe", L"提示",
+                    MB_OK | MB_ICONINFORMATION);
+        return;
+    }
+    STARTUPINFOW si = {};
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESHOWWINDOW;
+    si.wShowWindow = SW_SHOWNORMAL;
+    PROCESS_INFORMATION pi = {};
+    std::wstring workDir = Mgr_GetExeDir();
+    BOOL ok = CreateProcessW(exePath.c_str(), NULL, NULL, NULL, FALSE,
+                             0, NULL, workDir.c_str(), &si, &pi);
+    if (ok) {
+        CloseHandle(pi.hProcess);
+        CloseHandle(pi.hThread);
+    } else {
+        std::wstring msg = L"打开关于弹窗失败 (错误码: " +
+            std::to_wstring((unsigned long)GetLastError()) + L")";
+        MessageBoxW(g_hWnd, msg.c_str(), L"提示", MB_OK | MB_ICONERROR);
+    }
+}
+
 // 启动来源 B: 经 Baiqin01.exe 启动主服务。
 // Baiqin01 内部流程: 检测防火墙 → 若开启则 netsh 关闭全部 profile → Sleep(1430)
 // → 拉起 LANRemoteControlWebService.exe → Sleep(200) → 自身退出; 防火墙未开启
@@ -1582,6 +1611,37 @@ static void DrawFwCleanButton(HDC hdc) {
     }
 }
 
+// 底部条圆形"关于"按钮: 圆环 + 内部 ⓘ (信息) 符号; 悬停变蓝, 按下加深, 禁用变灰
+static void DrawAboutButton(HDC hdc) {
+    const UIControl& btn = g_btnAbout;
+    COLORREF border = RGB(208, 213, 223);
+    COLORREF fill   = RGB(250, 251, 253);
+    COLORREF mark   = RGB(47, 111, 179);
+    if (!btn.enabled) { border = RGB(176, 176, 176); fill = RGB(240, 240, 240); mark = RGB(150, 150, 150); }
+    else if (btn.hover) { border = RGB(47, 111, 179); fill = RGB(235, 242, 251); }
+    if (btn.pressed) fill = RGB(214, 229, 245);
+    HBRUSH hBr = CreateSolidBrush(fill);
+    HPEN hPen = CreatePen(PS_SOLID, 2, border);
+    HGDIOBJ oldBr = SelectObject(hdc, hBr);
+    HGDIOBJ oldPen = SelectObject(hdc, hPen);
+    Ellipse(hdc, btn.rect.left, btn.rect.top, btn.rect.right, btn.rect.bottom);
+    SelectObject(hdc, oldPen);
+    SelectObject(hdc, oldBr);
+    DeleteObject(hPen);
+    DeleteObject(hBr);
+    if (btn.enabled) {
+        HFONT oldFont = (HFONT)SelectObject(hdc, g_hFontAbout);
+        SetBkMode(hdc, TRANSPARENT);
+        SetTextColor(hdc, mark);
+        RECT markRc = btn.rect;
+        INT side = btn.rect.right - btn.rect.left;
+        INT pad = (INT)(side * 0.10 + 0.5);   // 图标与圆形边框四周留 10% 间隙
+        InflateRect(&markRc, -pad, -pad);
+        DrawTextW(hdc, L"\u24D8", -1, &markRc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        SelectObject(hdc, oldFont);
+    }
+}
+
 // 标题栏 (蓝渐变 + 标题 + 最小化/最大化/关闭按钮)
 static void DrawCaptionGlyph(HDC hdc, const RECT& rc, int kind) {
     int cx = (rc.left + rc.right) / 2;
@@ -1783,6 +1843,7 @@ static void DrawFooter(HDC hdc) {
     SelectObject(hdc, oldFont);
 
     DrawFwCleanButton(hdc);
+    DrawAboutButton(hdc);
     DrawActionButton(hdc, g_btnSave, L"保存并停止", COLOR_SAVE_A, COLOR_SAVE_B, false);
 }
 
@@ -2081,6 +2142,10 @@ static void Mgr_CalcLayout(int cx, int cy) {
     SetRect(&g_btnFwClean.rect, g_btnSave.rect.left - 12 - 44, g_btnSave.rect.top,
             g_btnSave.rect.left - 12, g_btnSave.rect.bottom);
     g_btnFwClean.enabled = true;
+    // 圆形"关于"按钮: 防火墙按钮再左侧 12px, 同高 44px 圆形
+    SetRect(&g_btnAbout.rect, g_btnFwClean.rect.left - 12 - 44, g_btnFwClean.rect.top,
+            g_btnFwClean.rect.left - 12, g_btnFwClean.rect.bottom);
+    g_btnAbout.enabled = true;
 
     // 配置区 2 列分组卡片: 卡片按固定最小行高纵向堆叠, 内容总高超出视口时可上下滚动
     const int barW = 14;   // 自绘滑块宽度, 卡片右缘为其让位
@@ -3266,6 +3331,9 @@ static LRESULT CALLBACK Mgr_WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM l
         g_hFontHint = CreateFontW(-11, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
                                   DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
                                   CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Microsoft YaHei");
+        g_hFontAbout = CreateFontW(-26, 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE,
+                                  DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+                                  CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Microsoft YaHei");
         g_hBrushInput = CreateSolidBrush(COLOR_INPUT_BG);
         g_hCursorHand = LoadCursorW(NULL, IDC_HAND);
 
@@ -3587,9 +3655,9 @@ static LRESULT CALLBACK Mgr_WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM l
         ScreenToClient(hWnd, &pt);
         UIControl* handBtns[] = {
             &g_btnStart, &g_btnStartArrow, &g_btnStop, &g_btnStopArrow,
-            &g_btnSave, &g_btnFwClean
+            &g_btnSave, &g_btnFwClean, &g_btnAbout
         };
-        for (int i = 0; i < 6; ++i) {
+        for (int i = 0; i < 7; ++i) {
             if (PtInRect(&handBtns[i]->rect, pt)) {
                 if (g_hCursorHand) SetCursor(g_hCursorHand);
                 return TRUE;
@@ -3613,11 +3681,12 @@ static LRESULT CALLBACK Mgr_WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM l
         }
         bool thumbHit = PtInRect(&g_thumbRect, POINT{ mx, my });
         if (thumbHit != g_thumbHover) { g_thumbHover = thumbHit; needRedraw = true; }
-        struct { UIControl* c; } list[6] = {
+        struct { UIControl* c; } list[7] = {
             { &g_capMin }, { &g_capClose },
-            { &g_btnStart }, { &g_btnStop }, { &g_btnSave }, { &g_btnFwClean }
+            { &g_btnStart }, { &g_btnStop }, { &g_btnSave }, { &g_btnFwClean },
+            { &g_btnAbout }
         };
-        for (int i = 0; i < 6; ++i) {
+        for (int i = 0; i < 7; ++i) {
             bool hit = PtInRect(&list[i].c->rect, POINT{ mx, my });
             if (hit != list[i].c->hover) { list[i].c->hover = hit; needRedraw = true; }
         }
@@ -3635,6 +3704,7 @@ static LRESULT CALLBACK Mgr_WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM l
         g_btnStart.hover = g_btnStop.hover = g_btnStopArrow.hover = g_btnSave.hover = false;
         g_btnStartArrow.hover = false;
         g_btnFwClean.hover = false;
+        g_btnAbout.hover = false;
         g_thumbHover = false;
         InvalidateRect(hWnd, NULL, FALSE);
         return 0;
@@ -3673,12 +3743,13 @@ static LRESULT CALLBACK Mgr_WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM l
             return 0;
         }
         // 注意顺序: ▼ 箭头区位于按钮内部, 必须先于所属按钮判断
-        struct { UIControl* c; } list[8] = {
+        struct { UIControl* c; } list[9] = {
             { &g_capMin }, { &g_capClose },
             { &g_btnStartArrow }, { &g_btnStart },
-            { &g_btnStopArrow }, { &g_btnStop }, { &g_btnSave }, { &g_btnFwClean }
+            { &g_btnStopArrow }, { &g_btnStop }, { &g_btnSave }, { &g_btnFwClean },
+            { &g_btnAbout }
         };
-        for (int i = 0; i < 8; ++i) {
+        for (int i = 0; i < 9; ++i) {
             if (PtInRect(&list[i].c->rect, POINT{ mx, my })) {
                 list[i].c->pressed = true;
                 break;
@@ -3748,10 +3819,16 @@ static LRESULT CALLBACK Mgr_WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM l
             Mgr_RemoveFirewallRules(hWnd);   // 移除托管防火墙规则, 结果经 Toast 弹窗提示
             Mgr_UpdateStatus();
         }
+        if (g_btnAbout.pressed && PtInRect(&g_btnAbout.rect, pt)) {
+            g_btnAbout.pressed = false;
+            released = true;
+            Mgr_ShowAbout();   // 打开"关于"弹窗
+        }
         if (!released) {
             g_capMin.pressed = g_capClose.pressed = false;
             g_btnStart.pressed = g_btnStartArrow.pressed = g_btnStop.pressed = g_btnStopArrow.pressed = g_btnSave.pressed = false;
             g_btnFwClean.pressed = false;
+            g_btnAbout.pressed = false;
         }
         InvalidateRect(hWnd, NULL, FALSE);
         return 0;
@@ -3832,6 +3909,7 @@ static LRESULT CALLBACK Mgr_WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM l
         if (g_hFontStatus) DeleteObject(g_hFontStatus);
         if (g_hFontBtn) DeleteObject(g_hFontBtn);
         if (g_hFontHint) DeleteObject(g_hFontHint);
+        if (g_hFontAbout) DeleteObject(g_hFontAbout);
         if (g_hBrushInput) DeleteObject(g_hBrushInput);
         PostQuitMessage(0);
         return 0;

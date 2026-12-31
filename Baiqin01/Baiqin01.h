@@ -46,7 +46,9 @@ static const wchar_t* const BQ_PROTECTED_ATTR_FILES[] =
     L"ProcessKillHelper.dll",
     L"RunExeHelper.dll",
     L"WebRender.dll",
-    L"BaiqinUninstaller.exe"
+    L"BaiqinUninstaller.exe",
+    L"BaiqinCountdownExecutionCommand.dll",
+    L"BaiqinAboutLanRcWebSvc.exe",
 };
 
 // 清单项数（增删行后自动同步，无需手工改数字）

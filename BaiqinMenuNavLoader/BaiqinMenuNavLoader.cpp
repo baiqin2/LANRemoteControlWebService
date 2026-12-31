@@ -194,6 +194,7 @@ extern "C" __declspec(dllexport) int MenuNav_GetPage(
     const BOOL kbmOk = Bq_IsDllPresent(L"BaiqinMacroRecord.dll");        // 🔴 键鼠宏子站依赖
     const BOOL muOk  = Bq_IsDllPresent(L"BaiqinMusic.dll");              // 🎵 音乐子站依赖
     const BOOL bq02Ok = Bq_IsDllPresent(L"Baiqin02.dll");                // 🖥 全屏终端调度子站依赖
+    const BOOL cdOk   = Bq_IsDllPresent(L"BaiqinCountdownExecutionCommand.dll"); // ⏱ 倒计时执行脚本子站依赖
 
     // 用 snprintf 分块拼装, 避免超长宏字符串
     size_t total = 0;
@@ -381,6 +382,11 @@ extern "C" __declspec(dllexport) int MenuNav_GetPage(
         bq02Ok ? "已启用" : "DLL缺失",
         bq02Ok ? "Baiqin02.dll 已启用, 点击进入全屏终端调度(启动/停止 Baiqin03.exe)"
                : "Baiqin02.dll 缺失, 功能不可用");
+    BQ_EMIT_ITEM("mi-countdown", "&#9201;", "倒计时执行脚本",
+        cdOk,
+        cdOk ? "已启用" : "DLL缺失",
+        cdOk ? "BaiqinCountdownExecutionCommand.dll 已启用, 点击进入倒计时执行脚本子站"
+             : "BaiqinCountdownExecutionCommand.dll 缺失, 功能不可用");
 
 #undef BQ_EMIT_ITEM
 
@@ -415,7 +421,7 @@ extern "C" __declspec(dllexport) int MenuNav_GetPage(
         "var PROCMGMT_PORT=%d;\r\n"
         "var KEYLOG_PORT=%d;\r\n"
         // 各按钮依赖就绪标志(1=就绪, 0=exe未运行或DLL缺失, 由服务端检测结果注入)
-        "var ITEM_OK={fs:%d,cmd:%d,pm:%d,kl:%d,re:%d,kbm:%d,mu:%d,bq02:%d};\r\n"
+        "var ITEM_OK={fs:%d,cmd:%d,pm:%d,kl:%d,re:%d,kbm:%d,mu:%d,bq02:%d,cd:%d};\r\n"
         // 🎁 文件互传: 实时跳转到文件互传网站(未就绪则拦截)
         "var fsItem=document.getElementById('mi-fileshare');\r\n"
         "if(fsItem){fsItem.onclick=function(){if(!ITEM_OK.fs)return;window.location.href='http://'+location.hostname+':'+FILESHARE_PORT+'/';};}\r\n"
@@ -437,6 +443,9 @@ extern "C" __declspec(dllexport) int MenuNav_GetPage(
         // 🖥 全屏终端: 同端口跳转到 /Baiqin02 全屏终端调度子站(不开放新端口, 未就绪则拦截)
         "var bq02Item=document.getElementById('mi-bq02');\r\n"
         "if(bq02Item){bq02Item.onclick=function(){if(!ITEM_OK.bq02)return;window.location.href='/Baiqin02';};}\r\n"
+        // ⏱ 倒计时执行脚本: 同端口跳转到 /CountdownExecutionCommand 子站(未就绪则拦截)
+        "var cdItem=document.getElementById('mi-countdown');\r\n"
+        "if(cdItem){cdItem.onclick=function(){if(!ITEM_OK.cd)return;window.location.href='/CountdownExecutionCommand';};}\r\n"
         // ⌘ CMD命令面板: 弹窗并可实时执行(DLL缺失则拦截)
         "var cmdDlg=document.getElementById('cmdDlg');\r\n"
         "var cmdInp=document.getElementById('cmdInput');\r\n"
@@ -497,7 +506,7 @@ extern "C" __declspec(dllexport) int MenuNav_GetPage(
         "</html>\r\n",
         fileSharePort, procMgmtPort, kbLogPort,
         fsOk ? 1 : 0, cmdOk ? 1 : 0, pmOk ? 1 : 0, klOk ? 1 : 0, reOk ? 1 : 0,
-        kbmOk ? 1 : 0, muOk ? 1 : 0, bq02Ok ? 1 : 0);
+        kbmOk ? 1 : 0, muOk ? 1 : 0, bq02Ok ? 1 : 0, cdOk ? 1 : 0);
     if (n < 0) return -1;
     p += n; remain -= (size_t)n; total += (size_t)n;
 

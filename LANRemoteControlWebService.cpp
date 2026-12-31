@@ -24,6 +24,7 @@
 #include <vector>
 #include <cstdlib>      // atexit (BqLog 退出兜底落盘)
 #include <cstring>      // strcmp/memcpy/strlen (BqLog 去重)
+#include <cctype>       // tolower (User-Agent 大小写归一)
 #include <thread>
 #include <atomic>
 #include <chrono>
@@ -411,6 +412,26 @@ PFN_Regedit_Init    g_baiqin_pfnRegedit_Init    = NULL;
 PFN_Regedit_GetPage g_baiqin_pfnRegedit_GetPage = NULL;
 PFN_Regedit_Api     g_baiqin_pfnRegedit_Api     = NULL;
 std::mutex          g_baiqin_RegeditLoadMtx;      // DLL(加载)互斥锁
+// ---- DLL ( BaiqinCountdownExecutionCommand.cpp ) ----
+//   功能: /CountdownExecutionCommand 倒计时执行脚本子站 (同端口不同路径, 不开放新端口)
+//   文件: BaiqinCountdownExecutionCommand.dll, 缺失时页面返回兜底提示页
+//   导出: BaiqinCountdown_Init / GetPcPage / GetMobilePage / Api / Shutdown
+std::atomic<bool> g_baiqin_CountdownDllTried(false);   // DLL(LoadLibrary)是否已尝试
+std::atomic<bool> g_baiqin_CountdownAvailable(false);  // DLL(加载+Init)是否可用
+HMODULE           g_baiqin_CountdownDll = NULL;        // BaiqinCountdownExecutionCommand.dll 句柄
+typedef BOOL (WINAPI *PFN_Countdown_Init)(LPCWSTR);
+typedef int  (WINAPI *PFN_Countdown_GetPcPage)(const char*, char*, int);
+typedef int  (WINAPI *PFN_Countdown_GetMobilePage)(const char*, char*, int);
+typedef int  (WINAPI *PFN_Countdown_Api)(const char*, char*, int);
+typedef void (WINAPI *PFN_Countdown_Shutdown)(void);
+typedef void (WINAPI *PFN_Countdown_PausePersist)(void);
+PFN_Countdown_Init        g_baiqin_pfnCountdown_Init     = NULL;
+PFN_Countdown_GetPcPage   g_baiqin_pfnCountdown_GetPcPage = NULL;
+PFN_Countdown_GetMobilePage g_baiqin_pfnCountdown_GetMobilePage = NULL;
+PFN_Countdown_Api         g_baiqin_pfnCountdown_Api      = NULL;
+PFN_Countdown_Shutdown    g_baiqin_pfnCountdown_Shutdown = NULL;
+PFN_Countdown_PausePersist g_baiqin_pfnCountdown_PausePersist = NULL;
+std::mutex                g_baiqin_CountdownLoadMtx;     // DLL(加载)互斥锁
 // ---- DLL ( BaiqinMacroRecord.cpp ) ----
 //   功能: /BaiqinMacroRecord 键鼠宏录制回放子站 (同端口不同路径, 不开放新端口)
 //   文件: BaiqinMacroRecord.dll, 缺失时 /BaiqinMacroRecord 返回兜底提示页
@@ -2717,6 +2738,135 @@ std::string baiqin_RegeditApi(const std::string& body) {
 }
 
 // ============================================================================
+// ⏱ 倒计时执行脚本子站 DLL (BaiqinCountdownExecutionCommand.dll)
+//   - /CountdownExecutionCommand: 选择脚本 + 相对时长倒计时, 到点静默执行一次
+//   - 不开放新端口, 复用主远控端口(同端口不同路径)
+// ============================================================================
+bool baiqin_LoadCountdownDll() {
+    if (g_baiqin_CountdownDllTried.load()) return g_baiqin_CountdownAvailable.load();
+    std::lock_guard<std::mutex> lk(g_baiqin_CountdownLoadMtx);
+    if (g_baiqin_CountdownDllTried.load()) return g_baiqin_CountdownAvailable.load();
+    g_baiqin_CountdownDllTried.store(true);
+    // DLL 搜索目录 (3 个, 与其他子站一致)
+    std::wstring dirs[3];
+    dirs[0] = baiqin_WorkDir();
+    dirs[1] = baiqin_ConfigBaseDir();
+    dirs[2] = baiqin_ExeDir();
+    std::wstring lastFailedPath;
+    DWORD lastErr = 0;
+    for (int i = 0; i < 3; ++i) {
+        if (dirs[i].empty()) continue;
+        std::wstring path = dirs[i] + L"BaiqinCountdownExecutionCommand.dll";
+        g_baiqin_CountdownDll = LoadLibraryW(path.c_str());
+        if (g_baiqin_CountdownDll) break;
+        lastFailedPath = path;
+        lastErr = GetLastError();
+    }
+    if (!g_baiqin_CountdownDll) {
+        char lb[512];
+        std::string pUtf8;
+        if (!lastFailedPath.empty()) {
+            int pl = WideCharToMultiByte(CP_UTF8, 0, lastFailedPath.c_str(), (int)lastFailedPath.size(), NULL, 0, NULL, NULL);
+            if (pl > 0) { pUtf8.resize(pl); WideCharToMultiByte(CP_UTF8, 0, lastFailedPath.c_str(), (int)lastFailedPath.size(), &pUtf8[0], pl, NULL, NULL); }
+        }
+        snprintf(lb, sizeof(lb), "Countdown DLL加载失败: path=%s err=%lu", pUtf8.c_str(), (unsigned long)lastErr);
+        BqLog_Write(lb);
+        g_baiqin_CountdownAvailable.store(false); return false;
+    }
+    g_baiqin_pfnCountdown_Init      = (PFN_Countdown_Init)GetProcAddress(g_baiqin_CountdownDll, "BaiqinCountdown_Init");
+    g_baiqin_pfnCountdown_GetPcPage = (PFN_Countdown_GetPcPage)GetProcAddress(g_baiqin_CountdownDll, "BaiqinCountdown_GetPcPage");
+    g_baiqin_pfnCountdown_GetMobilePage = (PFN_Countdown_GetMobilePage)GetProcAddress(g_baiqin_CountdownDll, "BaiqinCountdown_GetMobilePage");
+    g_baiqin_pfnCountdown_Api       = (PFN_Countdown_Api)GetProcAddress(g_baiqin_CountdownDll, "BaiqinCountdown_Api");
+    g_baiqin_pfnCountdown_Shutdown  = (PFN_Countdown_Shutdown)GetProcAddress(g_baiqin_CountdownDll, "BaiqinCountdown_Shutdown");
+    g_baiqin_pfnCountdown_PausePersist = (PFN_Countdown_PausePersist)GetProcAddress(g_baiqin_CountdownDll, "BaiqinCountdown_PausePersist");
+    if (!g_baiqin_pfnCountdown_Init || !g_baiqin_pfnCountdown_GetPcPage ||
+        !g_baiqin_pfnCountdown_GetMobilePage || !g_baiqin_pfnCountdown_Api) {
+        BqLog_Write("Countdown DLL导出函数缺失: Init/GetPcPage/GetMobilePage/Api");
+        FreeLibrary(g_baiqin_CountdownDll); g_baiqin_CountdownDll = NULL;
+        g_baiqin_pfnCountdown_Init = NULL; g_baiqin_pfnCountdown_GetPcPage = NULL;
+        g_baiqin_pfnCountdown_GetMobilePage = NULL; g_baiqin_pfnCountdown_Api = NULL;
+        g_baiqin_pfnCountdown_Shutdown = NULL; g_baiqin_pfnCountdown_PausePersist = NULL;
+        g_baiqin_CountdownAvailable.store(false); return false;
+    }
+    if (!g_baiqin_pfnCountdown_Init(baiqin_ConfigBaseDir().c_str())) {
+        BqLog_Write("Countdown DLL初始化失败: BaiqinCountdown_Init 返回 FALSE");
+        FreeLibrary(g_baiqin_CountdownDll); g_baiqin_CountdownDll = NULL;
+        g_baiqin_pfnCountdown_Init = NULL; g_baiqin_pfnCountdown_GetPcPage = NULL;
+        g_baiqin_pfnCountdown_GetMobilePage = NULL; g_baiqin_pfnCountdown_Api = NULL;
+        g_baiqin_pfnCountdown_Shutdown = NULL; g_baiqin_pfnCountdown_PausePersist = NULL;
+        g_baiqin_CountdownAvailable.store(false); return false;
+    }
+    g_baiqin_CountdownAvailable.store(true);
+    return true;
+}
+
+// /countdownstatus : 倒计时子站可用性 (1=DLL可用, 0=缺失)
+std::string baiqin_CountdownStatus() {
+    return baiqin_LoadCountdownDll() ? "1" : "0";
+}
+
+// /CountdownExecutionCommand : 倒计时执行脚本子站 HTML (来自 DLL)
+//   mobile=true 返回移动端卡片页, 否则返回 PC 端表格页; DLL 缺失时返回兜底提示页
+std::string baiqin_CountdownPage(bool mobile) {
+    std::wstring ws = g_baiqin_Cfg.siteName;
+    if (ws.empty()) ws = L"LAN Remote Control";
+    int ulen = WideCharToMultiByte(CP_UTF8, 0, ws.c_str(), (int)ws.size(), NULL, 0, NULL, NULL);
+    std::string siteNameUtf8(ulen > 0 ? ulen : 0, '\0');
+    if (ulen > 0) WideCharToMultiByte(CP_UTF8, 0, ws.c_str(), (int)ws.size(), &siteNameUtf8[0], ulen, NULL, NULL);
+
+    if (baiqin_LoadCountdownDll()) {
+        std::vector<char> buf(131072, 0);
+        int n = mobile
+            ? g_baiqin_pfnCountdown_GetMobilePage(siteNameUtf8.c_str(), buf.data(), (int)buf.size())
+            : g_baiqin_pfnCountdown_GetPcPage(siteNameUtf8.c_str(), buf.data(), (int)buf.size());
+        if (n > 0 && n < (int)buf.size()) {
+            return std::string(buf.data(), n);
+        }
+        BqLog_Write("Countdown DLL页面生成失败: GetPage 返回异常");
+    }
+    // ---- 兜底页: DLL 缺失时提示放置 BaiqinCountdownExecutionCommand.dll ----
+    std::ostringstream h;
+    h << "<!DOCTYPE html><html lang='zh'><head><meta charset='utf-8'>"
+      << "<meta name='viewport' content='width=device-width,initial-scale=1'>"
+      << "<title>" << siteNameUtf8 << " - 倒计时命令执行</title>"
+      << "<style>body{font-family:system-ui;background:#eef1f6;color:#1f2733;margin:0}"
+      << ".topbar{display:flex;align-items:center;gap:10px;padding:12px 14px;background:#fff;border-bottom:1px solid #e2e8f0}"
+      << ".back{padding:8px 14px;border:none;border-radius:20px;background:#0a84ff;color:#fff;font-size:15px;cursor:pointer}"
+      << ".title{font-size:17px;font-weight:600}"
+      << ".tip{margin:24px 16px;padding:16px;background:#fff;border:1px solid #e2e8f0;border-radius:12px;font-size:14px;line-height:1.7;color:#6b7686}</style></head><body>"
+      << "<div class='topbar'>"
+      << "<button class='back' onclick=\"history.length>1?history.back():location.href='/';\">← 返回</button>"
+      << "<span class='title'>⏱ 倒计时命令执行</span></div>"
+      << "<div class='tip'>功能未启用: 缺少 <b>BaiqinCountdownExecutionCommand.dll</b><br>"
+      << "请将 BaiqinCountdownExecutionCommand.dll 放到主程序目录后重启服务, 即可使用倒计时执行脚本子站。</div>"
+      << "</body></html>";
+    return h.str();
+}
+
+// POST /CountdownExecutionCommand/api : 倒计时 API (表单编码 -> JSON)
+//   action=status|start|pause|resume|stop|runNow, 由 DLL 解析处理
+std::string baiqin_CountdownApi(const std::string& body) {
+    if (!baiqin_LoadCountdownDll() || !g_baiqin_pfnCountdown_Api) {
+        return "{\"ok\":0,\"err\":\"功能未启用(BaiqinCountdownExecutionCommand.dll缺失)\"}";
+    }
+    if (body.empty()) return "{\"ok\":0,\"err\":\"请求为空\"}";
+    std::vector<char> out(1048576, 0);
+    int n = g_baiqin_pfnCountdown_Api(body.c_str(), out.data(), (int)out.size());
+    if (n <= 0 || n >= (int)out.size()) {
+        return "{\"ok\":0,\"err\":\"倒计时操作执行失败\"}";
+    }
+    return std::string(out.data(), n);
+}
+
+// 轻量挂起倒计时(供"只关网页、进程不退"的停止事件调用): 暂停并落盘剩余秒,
+// 不回收线程; 仅在 DLL 已加载时生效, 未加载则静默跳过。
+static void baiqin_CountdownPausePersist() {
+    if (g_baiqin_CountdownDll && g_baiqin_pfnCountdown_PausePersist) {
+        g_baiqin_pfnCountdown_PausePersist();
+    }
+}
+
+// ============================================================================
 // 🔴 键鼠宏录制回放子站 DLL (BaiqinMacroRecord.dll)
 //   - /BaiqinMacroRecord 子网站: 🔴录制 / ⬛停止录制 / ▶️回放 / ⏹️停止回放
 //   - 屏幕渲染与音频传输由 DLL 内部调用 BaiqinStreamGuard.dll 完成
@@ -4578,6 +4728,31 @@ void baiqin_ClientThread(SOCKET s) {
                 // 🌍 注册表编辑器 API(枚举/保存/删除, 表单编码 -> JSON, 由 BaiqinRegeditPage.dll 处理)
                 baiqin_Respond(s, 200, "application/json; charset=utf-8", baiqin_RegeditApi(body), ka);
             }
+            else if (method == "GET" && (path == "/CountdownExecutionCommand" || path == "/countdownexecutioncommand")) {
+                // ⏱ 倒计时执行脚本子站(同端口不同路径, 不开放新端口); 按 User-Agent 区分 PC / 移动端页面
+                bool cdMobile = false;
+                {
+                    size_t uaPos = req.find("User-Agent:");
+                    if (uaPos == std::string::npos) uaPos = req.find("user-agent:");
+                    if (uaPos != std::string::npos) {
+                        size_t eol = req.find("\r\n", uaPos);
+                        std::string ua = req.substr(uaPos, eol == std::string::npos ? std::string::npos : eol - uaPos);
+                        for (size_t i = 0; i < ua.size(); ++i) ua[i] = (char)tolower((unsigned char)ua[i]);
+                        if (ua.find("mobile") != std::string::npos || ua.find("android") != std::string::npos ||
+                            ua.find("iphone") != std::string::npos || ua.find("ipad") != std::string::npos ||
+                            ua.find("phone") != std::string::npos) cdMobile = true;
+                    }
+                }
+                baiqin_Respond(s, 200, baiqin_Text::HtmlCharset, baiqin_CountdownPage(cdMobile), ka);
+            }
+            else if (method == "GET" && path == "/countdownstatus") {
+                // 倒计时子站可用性: 1=DLL可用, 0=缺失(返回兜底提示页)
+                baiqin_Respond(s, 200, "text/plain", baiqin_CountdownStatus(), ka);
+            }
+            else if (method == "POST" && (path == "/CountdownExecutionCommand/api" || path == "/countdownexecutioncommand/api")) {
+                // ⏱ 倒计时 API(status/start/pause/resume/stop/runNow, 表单编码 -> JSON, 由 DLL 处理)
+                baiqin_Respond(s, 200, "application/json; charset=utf-8", baiqin_CountdownApi(body), ka);
+            }
             else if (method == "GET" && (path == "/BaiqinMacroRecord" || path == "/baiqinmacrorecord")) {
                 // 🔴 键鼠宏录制回放子站(同端口不同路径, 不开放新端口)
                 baiqin_Respond(s, 200, baiqin_Text::HtmlCharset, baiqin_MacroRecordPage(), ka);
@@ -5074,6 +5249,9 @@ void baiqin_AcceptLoop() {
                 g_baiqin_Listen = INVALID_SOCKET;
             }
             g_baiqin_WebRunning.store(false);
+            // 挂起倒计时: 暂停并落盘剩余秒, 避免关网页后后台继续到点执行;
+            // 重新开网页后保持暂停态, 由页面手动点继续续跑。
+            baiqin_CountdownPausePersist();
         }
         // 3. 启动Web服务事件: 重建监听socket,网页端恢复访问
         if (g_baiqin_CmdStartEvent && WaitForSingleObject(g_baiqin_CmdStartEvent, 0) == WAIT_OBJECT_0) {
@@ -5271,6 +5449,18 @@ int WINAPI wWinMain(_In_ HINSTANCE, _In_opt_ HINSTANCE, _In_ PWSTR pCmdLine, _In
     if (g_baiqin_RegeditDll) {
         FreeLibrary(g_baiqin_RegeditDll);
         g_baiqin_RegeditDll = NULL;
+    }
+    // 倒计时执行脚本子站 DLL 卸载: 先回调 Shutdown 暂停落盘并等待脚本进程收尾, 再卸载
+    if (g_baiqin_CountdownDll) {
+        if (g_baiqin_pfnCountdown_Shutdown) g_baiqin_pfnCountdown_Shutdown();
+        FreeLibrary(g_baiqin_CountdownDll);
+        g_baiqin_CountdownDll = NULL;
+        g_baiqin_pfnCountdown_Init = NULL;
+        g_baiqin_pfnCountdown_GetPcPage = NULL;
+        g_baiqin_pfnCountdown_GetMobilePage = NULL;
+        g_baiqin_pfnCountdown_Api = NULL;
+        g_baiqin_pfnCountdown_Shutdown = NULL;
+        g_baiqin_pfnCountdown_PausePersist = NULL;
     }
     // 子站 DLL 卸载: Baiqin02.dll(全屏终端调度)
     if (g_baiqin_Baiqin02Dll) {
